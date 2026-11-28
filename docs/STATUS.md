@@ -1747,3 +1747,4 @@ that its host checks are done).
     that log its first 80 format queries with ANGLE's answers and every incomplete framebuffer. On the
     first query (Unity's context current) the wrapper tests RGBA16F, R11F_G11F_B10F, RGBA32F and RGBA8:
     sample counts and a framebuffer with a 16x16 texture each. The run-104 probe is removed.
+- **IPA run 105** (5e90135: GL probe in the engine's context) built successfully.

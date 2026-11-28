@@ -1704,3 +1704,4 @@ that its host checks are done).
       reported there; re-entry into guest code stays blocked until ResumeThread. A thread with no guest
       frames (depth 0) used to be scanned not at all; now its host frames are.
     - Host tests green (Linux: no Mach, no snapshot).
+- **IPA run 102** (73f3949: GC scans the engine threads' ARM64 frames) built successfully, so the Apple code compiles.

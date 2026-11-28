@@ -1739,3 +1739,11 @@ that its host checks are done).
     glGetInternalformativ sample counts and framebuffer completeness for RGBA16F, R11F_G11F_B10F,
     RGBA32F, RG16F, R16F and RGBA8. This shows whether ANGLE or Unity's caps logic refuses the format.
 - **IPA run 104** (03711b5: FPS counter, GL probe) built successfully.
+- **Run 104 (2026-11-28):** same picture as run 103 (1,422 RenderTextures not created). The GL probe in a
+  context of its own got nothing: glGetString returned NULL, no query answered. Our context was not
+  usable that way.
+  - Next build: the probe moves into **the engine's own context**. The engine resolves
+    `glGetInternalformativ` and `glCheckFramebufferStatus` through dlsym (interposed), so it gets wrappers
+    that log its first 80 format queries with ANGLE's answers and every incomplete framebuffer. On the
+    first query (Unity's context current) the wrapper tests RGBA16F, R11F_G11F_B10F, RGBA32F and RGBA8:
+    sample counts and a framebuffer with a 16x16 texture each. The run-104 probe is removed.

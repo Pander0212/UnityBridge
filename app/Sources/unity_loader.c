@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,89 @@ static void *ub_dlopen(const char *path, int flags)
     return g_bionic_dlopen ? g_bionic_dlopen(path, flags) : NULL;
 }
 
+// M8: Unity's own view of the render target formats (run 103/104: R16G16B16A16_SFloat refused, black
+// photos). The engine resolves glGetInternalformativ and glCheckFramebufferStatus through dlsym; it
+// gets wrappers that log its first queries and ANGLE's answers. On the first query (Unity's context
+// is current then) each float format also gets a test framebuffer.
+static void *g_gl_handle;
+static void (*r_glGetInternalformativ)(unsigned, unsigned, unsigned, int, int *);
+static unsigned (*r_glCheckFramebufferStatus)(unsigned);
+static void gl_probe_in_engine_context(void)
+{
+    void *(*sym)(void *, const char *) = g_bionic_dlsym;
+    if (!sym) return;
+    const unsigned char *(*get_string)(unsigned) = (const unsigned char *(*)(unsigned))sym(g_gl_handle, "glGetString");
+    void (*gen_textures)(int, unsigned *) = (void (*)(int, unsigned *))sym(g_gl_handle, "glGenTextures");
+    void (*bind_texture)(unsigned, unsigned) = (void (*)(unsigned, unsigned))sym(g_gl_handle, "glBindTexture");
+    void (*tex_image)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *) =
+        (void (*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *))sym(g_gl_handle, "glTexImage2D");
+    void (*gen_framebuffers)(int, unsigned *) = (void (*)(int, unsigned *))sym(g_gl_handle, "glGenFramebuffers");
+    void (*bind_framebuffer)(unsigned, unsigned) = (void (*)(unsigned, unsigned))sym(g_gl_handle, "glBindFramebuffer");
+    void (*framebuffer_texture)(unsigned, unsigned, unsigned, unsigned, int) =
+        (void (*)(unsigned, unsigned, unsigned, unsigned, int))sym(g_gl_handle, "glFramebufferTexture2D");
+    void (*get_integerv)(unsigned, int *) = (void (*)(unsigned, int *))sym(g_gl_handle, "glGetIntegerv");
+    unsigned (*get_error)(void) = (unsigned (*)(void))sym(g_gl_handle, "glGetError");
+    void (*delete_textures)(int, const unsigned *) = (void (*)(int, const unsigned *))sym(g_gl_handle, "glDeleteTextures");
+    void (*delete_framebuffers)(int, const unsigned *) = (void (*)(int, const unsigned *))sym(g_gl_handle, "glDeleteFramebuffers");
+    if (!r_glCheckFramebufferStatus) r_glCheckFramebufferStatus = (unsigned (*)(unsigned))sym(g_gl_handle, "glCheckFramebufferStatus");
+    if (!get_string || !gen_textures || !bind_texture || !tex_image || !gen_framebuffers || !bind_framebuffer ||
+        !framebuffer_texture || !get_integerv || !get_error || !r_glCheckFramebufferStatus) { line("gl probe: entry points missing"); return; }
+    const char *ext = (const char *)get_string(0x1F03);
+    line("gl probe (engine context): %s; EXT_color_buffer_float %s, EXT_color_buffer_half_float %s",
+         (const char *)get_string(0x1F02), ext && strstr(ext, "GL_EXT_color_buffer_float") ? "yes" : "no",
+         ext && strstr(ext, "GL_EXT_color_buffer_half_float") ? "yes" : "no");
+    int old_fbo = 0, old_tex = 0;
+    get_integerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &old_fbo);
+    get_integerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &old_tex);
+    static const struct { const char *name; unsigned internal, format, type; } fmts[] = {
+        {"RGBA16F", 0x881A, 0x1908, 0x140B}, {"R11F_G11F_B10F", 0x8C3A, 0x1907, 0x140B}, {"RGBA32F", 0x8814, 0x1908, 0x1406},
+        {"RGBA8", 0x8058, 0x1908, 0x1401},
+    };
+    while (get_error() != 0) {}
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        int counts = -1, samples[4] = {0};
+        if (r_glGetInternalformativ) {
+            r_glGetInternalformativ(0x8D41, fmts[i].internal, 0x9380, 1, &counts);
+            if (counts > 0) r_glGetInternalformativ(0x8D41, fmts[i].internal, 0x80A9, counts < 4 ? counts : 4, samples);
+        }
+        unsigned tex = 0, fbo = 0;
+        gen_textures(1, &tex);
+        bind_texture(0x0DE1, tex);
+        tex_image(0x0DE1, 0, (int)fmts[i].internal, 16, 16, 0, fmts[i].format, fmts[i].type, NULL);
+        const unsigned terr = get_error();
+        gen_framebuffers(1, &fbo);
+        bind_framebuffer(0x8D40, fbo);
+        framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, tex, 0);
+        const unsigned status = r_glCheckFramebufferStatus(0x8D40);
+        line("gl probe: %-15s sample counts %d (%d %d %d %d), texture error %#x, framebuffer %s (%#x)", fmts[i].name, counts,
+             samples[0], samples[1], samples[2], samples[3], terr, status == 0x8CD5 ? "complete" : "INCOMPLETE", status);
+        bind_framebuffer(0x8D40, (unsigned)old_fbo);
+        if (delete_framebuffers) delete_framebuffers(1, &fbo);
+        if (delete_textures) delete_textures(1, &tex);
+    }
+    bind_texture(0x0DE1, (unsigned)old_tex);
+    while (get_error() != 0) {}
+}
+
+static void w_glGetInternalformativ(unsigned target, unsigned internal, unsigned pname, int size, int *params)
+{
+    static atomic_int calls;
+    const int n = atomic_fetch_add(&calls, 1);
+    if (n == 0) gl_probe_in_engine_context();
+    r_glGetInternalformativ(target, internal, pname, size, params);
+    if (n < 80) line("gl: Unity glGetInternalformativ(%#x, %#x, %#x, %d) -> %d %d %d %d", target, internal, pname, size,
+                     size > 0 && params ? params[0] : -1, size > 1 && params ? params[1] : -1, size > 2 && params ? params[2] : -1,
+                     size > 3 && params ? params[3] : -1);
+}
+
+static unsigned w_glCheckFramebufferStatus(unsigned target)
+{
+    static atomic_int bad;
+    const unsigned status = r_glCheckFramebufferStatus(target);
+    if (status != 0x8CD5 && atomic_fetch_add(&bad, 1) < 40) line("gl: Unity glCheckFramebufferStatus -> %#x (incomplete)", status);
+    return status;
+}
+
 static void *ub_dlsym(void *handle, const char *name)
 {
     if (handle == &g_il2cpp_handle) {
@@ -116,6 +200,16 @@ static void *ub_dlsym(void *handle, const char *name)
         return fn;
     }
     void *r = g_bionic_dlsym ? g_bionic_dlsym(handle, name) : NULL;
+    if (r && name && !strcmp(name, "glGetInternalformativ")) {
+        g_gl_handle = handle;
+        r_glGetInternalformativ = (void (*)(unsigned, unsigned, unsigned, int, int *))r;
+        return (void *)w_glGetInternalformativ;
+    }
+    if (r && name && !strcmp(name, "glCheckFramebufferStatus")) {
+        if (!g_gl_handle) g_gl_handle = handle;
+        r_glCheckFramebufferStatus = (unsigned (*)(unsigned))r;
+        return (void *)w_glCheckFramebufferStatus;
+    }
     // A global lookup of an il2cpp_* name: libil2cpp.so is not loaded in Husk's namespace, so answer it here.
     if (!r && name && !strncmp(name, "il2cpp_", 7) && handle == NULL) r = ub_il2cpp_symbol(name);
     return r;
@@ -1108,99 +1202,6 @@ unsigned long ub_unity_frames_presented(void) { return (unsigned long)tl_egl_fra
 unsigned long ub_unity_frames_rendered(void) { return (unsigned long)tl_unity_frames(); }
 
 
-// M8: what ANGLE says about the render target formats Unity asks for (run 103: "R16G16B16A16_SFloat is
-// not supported. RenderTexture::GetTemporary fallbacks to None", 1,404 RenderTextures not created,
-// black where the game draws its photos). A context of our own, before the engine's: the extensions,
-// glGetInternalformativ's sample counts and a framebuffer with a texture of each format.
-static void *probe_sym(void *h, const char *name)
-{
-    void *f = dlsym(h, name);
-    if (f) return f;
-    void *(*gpa)(const char *) = (void *(*)(const char *))dlsym(h, "eglGetProcAddress");
-    return gpa ? gpa(name) : NULL;
-}
-
-static void gl_format_probe(const char *angle)
-{
-    void *h = dlopen(angle, RTLD_NOW | RTLD_LOCAL);
-    if (!h) { line("gl probe: cannot open ANGLE"); return; }
-    typedef void *(*getdisplay_fn)(void *);
-    typedef unsigned (*init_fn)(void *, int *, int *);
-    typedef unsigned (*choose_fn)(void *, const int *, void **, int, int *);
-    typedef void *(*ctx_fn)(void *, void *, void *, const int *);
-    typedef void *(*pbuf_fn)(void *, void *, const int *);
-    typedef unsigned (*current_fn)(void *, void *, void *, void *);
-    typedef unsigned (*destroy_fn)(void *, void *);
-    getdisplay_fn get_display = (getdisplay_fn)dlsym(h, "eglGetDisplay");
-    init_fn initialize = (init_fn)dlsym(h, "eglInitialize");
-    choose_fn choose = (choose_fn)dlsym(h, "eglChooseConfig");
-    ctx_fn create_context = (ctx_fn)dlsym(h, "eglCreateContext");
-    pbuf_fn create_pbuffer = (pbuf_fn)dlsym(h, "eglCreatePbufferSurface");
-    current_fn make_current = (current_fn)dlsym(h, "eglMakeCurrent");
-    destroy_fn destroy_context = (destroy_fn)dlsym(h, "eglDestroyContext"), destroy_surface = (destroy_fn)dlsym(h, "eglDestroySurface");
-    const unsigned char *(*get_string)(unsigned) = (const unsigned char *(*)(unsigned))probe_sym(h, "glGetString");
-    void (*get_internalformativ)(unsigned, unsigned, unsigned, int, int *) = (void (*)(unsigned, unsigned, unsigned, int, int *))probe_sym(h, "glGetInternalformativ");
-    void (*gen_textures)(int, unsigned *) = (void (*)(int, unsigned *))probe_sym(h, "glGenTextures");
-    void (*bind_texture)(unsigned, unsigned) = (void (*)(unsigned, unsigned))probe_sym(h, "glBindTexture");
-    void (*tex_image)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *) =
-        (void (*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *))probe_sym(h, "glTexImage2D");
-    void (*gen_framebuffers)(int, unsigned *) = (void (*)(int, unsigned *))probe_sym(h, "glGenFramebuffers");
-    void (*bind_framebuffer)(unsigned, unsigned) = (void (*)(unsigned, unsigned))probe_sym(h, "glBindFramebuffer");
-    void (*framebuffer_texture)(unsigned, unsigned, unsigned, unsigned, int) = (void (*)(unsigned, unsigned, unsigned, unsigned, int))probe_sym(h, "glFramebufferTexture2D");
-    unsigned (*check_status)(unsigned) = (unsigned (*)(unsigned))probe_sym(h, "glCheckFramebufferStatus");
-    void (*delete_textures)(int, const unsigned *) = (void (*)(int, const unsigned *))probe_sym(h, "glDeleteTextures");
-    void (*delete_framebuffers)(int, const unsigned *) = (void (*)(int, const unsigned *))probe_sym(h, "glDeleteFramebuffers");
-    unsigned (*get_error)(void) = (unsigned (*)(void))probe_sym(h, "glGetError");
-    if (!get_display || !initialize || !choose || !create_context || !create_pbuffer || !make_current || !get_string ||
-        !get_internalformativ || !gen_textures || !bind_texture || !tex_image || !gen_framebuffers || !bind_framebuffer ||
-        !framebuffer_texture || !check_status || !get_error) { line("gl probe: ANGLE entry points missing"); return; }
-    void *dpy = get_display(NULL);
-    int major = 0, minor = 0;
-    if (!dpy || !initialize(dpy, &major, &minor)) { line("gl probe: no EGL display"); return; }
-    const int cfg_attr[] = {0x3040 /* EGL_RENDERABLE_TYPE */, 0x40 /* ES3 */, 0x3033 /* SURFACE_TYPE */, 0x1 /* PBUFFER */,
-                            0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038};
-    void *config = NULL;
-    int n = 0;
-    if (!choose(dpy, cfg_attr, &config, 1, &n) || n < 1) { line("gl probe: no ES3 pbuffer config"); return; }
-    const int ctx_attr[] = {0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, 3, 0x3038};
-    const int pb_attr[] = {0x3057, 16, 0x3056, 16, 0x3038};
-    void *ctx = create_context(dpy, config, NULL, ctx_attr);
-    void *pb = create_pbuffer(dpy, config, pb_attr);
-    if (!ctx || !pb || !make_current(dpy, pb, pb, ctx)) { line("gl probe: no context"); return; }
-    const char *ext = (const char *)get_string(0x1F03);
-    line("gl probe: %s; EXT_color_buffer_float %s, EXT_color_buffer_half_float %s, EXT_float_blend %s",
-         (const char *)get_string(0x1F02), ext && strstr(ext, "GL_EXT_color_buffer_float") ? "yes" : "no",
-         ext && strstr(ext, "GL_EXT_color_buffer_half_float") ? "yes" : "no", ext && strstr(ext, "GL_EXT_float_blend") ? "yes" : "no");
-    static const struct { const char *name; unsigned internal, format, type; } fmts[] = {
-        {"RGBA16F", 0x881A, 0x1908, 0x140B}, {"R11F_G11F_B10F", 0x8C3A, 0x1907, 0x140B}, {"RGBA32F", 0x8814, 0x1908, 0x1406},
-        {"RG16F", 0x822F, 0x8227, 0x140B}, {"R16F", 0x822D, 0x1903, 0x140B}, {"RGBA8", 0x8058, 0x1908, 0x1401},
-    };
-    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
-        int counts = -1, samples[8] = {0};
-        get_internalformativ(0x8D41 /* GL_RENDERBUFFER */, fmts[i].internal, 0x9380 /* GL_NUM_SAMPLE_COUNTS */, 1, &counts);
-        if (counts > 0) get_internalformativ(0x8D41, fmts[i].internal, 0x80A9 /* GL_SAMPLES */, counts < 8 ? counts : 8, samples);
-        const unsigned qerr = get_error();
-        unsigned tex = 0, fbo = 0;
-        gen_textures(1, &tex);
-        bind_texture(0x0DE1, tex);
-        tex_image(0x0DE1, 0, (int)fmts[i].internal, 16, 16, 0, fmts[i].format, fmts[i].type, NULL);
-        const unsigned terr = get_error();
-        gen_framebuffers(1, &fbo);
-        bind_framebuffer(0x8D40, fbo);
-        framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, tex, 0);
-        const unsigned status = check_status(0x8D40);
-        bind_framebuffer(0x8D40, 0);
-        if (delete_framebuffers) delete_framebuffers(1, &fbo);
-        if (delete_textures) delete_textures(1, &tex);
-        line("gl probe: %-15s sample counts %d (%d %d %d %d), query error %#x, texture error %#x, framebuffer %s (%#x)",
-             fmts[i].name, counts, samples[0], samples[1], samples[2], samples[3], qerr, terr,
-             status == 0x8CD5 ? "complete" : "INCOMPLETE", status);
-    }
-    make_current(dpy, NULL, NULL, NULL);
-    if (destroy_surface) destroy_surface(dpy, pb);
-    if (destroy_context) destroy_context(dpy, ctx);
-}
-
 // `frames` (M3f): with ANGLE, draw off-screen and keep frames 1-3 and the latest one (every 60th
 // frame) as BMP files in that folder (Husk's frame capture). NULL: no graphics (M3d/M3e). With the
 // app's layer set (ub_unity_set_surface), ANGLE presents into it instead.
@@ -1230,7 +1231,6 @@ static bool start(const char *apk, const char *app_data, const char *frames)
             line("graphics: no libANGLE-shared.dylib in the app's Frameworks: the engine has no EGL");
         }
     }
-    if (cfg.angle_egl) gl_format_probe(cfg.angle_egl);
     line("tl_unity_start: libmain.so JNI_OnLoad, then NativeLoader.load (libunity.so) ...");
     const bool started = tl_unity_start(&cfg);
     line("tl_unity_start -> %s", started ? "true" : "false");

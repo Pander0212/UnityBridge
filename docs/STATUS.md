@@ -1738,3 +1738,4 @@ that its host checks are done).
   - **GL probe**: before the engine starts, a context of our own reports the extensions, the
     glGetInternalformativ sample counts and framebuffer completeness for RGBA16F, R11F_G11F_B10F,
     RGBA32F, RG16F, R16F and RGBA8. This shows whether ANGLE or Unity's caps logic refuses the format.
+- **IPA run 104** (03711b5: FPS counter, GL probe) built successfully.

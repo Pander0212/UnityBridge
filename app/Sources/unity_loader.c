@@ -191,6 +191,26 @@ static unsigned w_glCheckFramebufferStatus(unsigned target)
     return status;
 }
 
+// M8: Unity treats a GPU whose GL_VENDOR/GL_RENDERER names "Apple" as Apple's own iOS GLES driver
+// and switches workarounds on for it (libunity 2022.3: the vendor scan at +0xf5dbcc sets a flag that
+// later turns off EXT_color_buffer_float/_half_float use, among others). Run 105: ANGLE renders
+// RGBA16F fine (complete framebuffers, 4x/2x MSAA), but Unity never even asked for it, and every
+// HDR RenderTexture failed. ANGLE over Metal has none of that driver's bugs, so the engine is given
+// the strings with "Apple" written as "Metal".
+static const unsigned char *(*r_glGetString)(unsigned);
+static const unsigned char *w_glGetString(unsigned name)
+{
+    const unsigned char *s = r_glGetString(name);
+    if (!s || (name != 0x1F00 /* GL_VENDOR */ && name != 0x1F01 /* GL_RENDERER */)) return s;
+    static char vendor[256], renderer[256];
+    static atomic_int said;
+    char *out = name == 0x1F00 ? vendor : renderer;
+    snprintf(out, 256, "%s", (const char *)s);
+    for (char *p = strstr(out, "Apple"); p; p = strstr(p + 5, "Apple")) memcpy(p, "Metal", 5);
+    if (atomic_fetch_add(&said, 1) < 2) line("gl: %s for the engine: %s", name == 0x1F00 ? "GL_VENDOR" : "GL_RENDERER", out);
+    return (const unsigned char *)out;
+}
+
 static void *ub_dlsym(void *handle, const char *name)
 {
     if (handle == &g_il2cpp_handle) {
@@ -204,6 +224,10 @@ static void *ub_dlsym(void *handle, const char *name)
         g_gl_handle = handle;
         r_glGetInternalformativ = (void (*)(unsigned, unsigned, unsigned, int, int *))r;
         return (void *)w_glGetInternalformativ;
+    }
+    if (r && name && !strcmp(name, "glGetString")) {
+        r_glGetString = (const unsigned char *(*)(unsigned))r;
+        return (void *)w_glGetString;
     }
     if (r && name && !strcmp(name, "glCheckFramebufferStatus")) {
         if (!g_gl_handle) g_gl_handle = handle;

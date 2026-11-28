@@ -1748,3 +1748,16 @@ that its host checks are done).
     first query (Unity's context current) the wrapper tests RGBA16F, R11F_G11F_B10F, RGBA32F and RGBA8:
     sample counts and a framebuffer with a 16x16 texture each. The run-104 probe is removed.
 - **IPA run 105** (5e90135: GL probe in the engine's context) built successfully.
+- **Run 105 (2026-11-28), the answer:**
+  - ANGLE has all of it. In the engine's context: EXT_color_buffer_float and _half_float, RGBA16F,
+    R11F_G11F_B10F, RGBA32F and RGBA8 framebuffers complete, renderbuffer sample counts 4 and 2. Unity
+    queried sample counts for R16F, RG16F, R11F_G11F_B10F, R32F, RG32F and the 8-bit formats, but **never
+    for RGBA16F or RGBA32F**: it had decided beforehand that it cannot render to them.
+  - Cause: libunity's GPU vendor scan (+0xf5dbcc) searches the vendor/renderer string for "PowerVR",
+    "Apple" and "Mali" and sets a flag for each. ANGLE says `Google Inc. (Apple)` / `ANGLE (Apple, ANGLE
+    Metal Renderer: Apple A16 GPU ...)`, so the Apple flag is set. Where it is read, it switches off the
+    extension checks 0x35/0x36 (+0xf61e64, +0xf61ee8) and changes further limits: the workarounds for
+    Apple's own iOS GLES driver. ANGLE over Metal has none of that driver's bugs.
+  - Fix: the engine's `glGetString` (resolved through dlsym, interposed) returns GL_VENDOR and
+    GL_RENDERER with "Apple" written as "Metal".
+  - User's FPS counter: 16-24 FPS in the menus (run 103 by the log: about 8).

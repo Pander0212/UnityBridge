@@ -1761,3 +1761,4 @@ that its host checks are done).
   - Fix: the engine's `glGetString` (resolved through dlsym, interposed) returns GL_VENDOR and
     GL_RENDERER with "Apple" written as "Metal".
   - User's FPS counter: 16-24 FPS in the menus (run 103 by the log: about 8).
+- **IPA run 106** (f4f949a: vendor strings without "Apple") built successfully.

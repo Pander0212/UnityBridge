@@ -27,3 +27,6 @@ int ub_unity_engine_run(const char *unityDir, const char *gameData, const char *
 // and its touches (phase 0 down, 1 move, 2 up; pixels, y down).
 void ub_unity_set_surface(void *metalLayer, int width, int height);
 void ub_unity_touch(int phase, int identifier, float x, float y);
+// The FPS counter: frames presented to the screen, and frames the engine rendered, so far.
+unsigned long ub_unity_frames_presented(void);
+unsigned long ub_unity_frames_rendered(void);

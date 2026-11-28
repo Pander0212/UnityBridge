@@ -1719,3 +1719,22 @@ that its host checks are done).
   - Also seen: `Hidden/VideoDecodeAndroid` is missing (the video shaders of Unity's Android player).
     Expected; the video work comes next.
 - **IPA run 103** (ea011c2: nested CallWin64 restores the caller's rsp) built successfully.
+- **Run 103 on the device, Snapshot! (2026-11-28): runs without crashing, menus visible, no photos.**
+  - The menus and UI draw. Black wherever the game renders into a RenderTexture:
+    `'R16G16B16A16_SFloat' is not supported. RenderTexture::GetTemporary fallbacks to None`, then
+    `RenderTexture.Create failed: colorFormat & depthStencilFormat cannot both be none`, 1,404 times.
+    ANGLE reports OpenGL ES 3.0 with GL_EXT_color_buffer_float and _half_float. Why Unity's format caps
+    still say no is open.
+  - Speed: 252 frames from 30 s to 60 s, about 8 FPS. Part of that is likely the error spam above (an
+    error with a stack trace every frame).
+  - Also: the video shaders missing (expected), UnityTls has no CA store (`Curl error 60`), and two
+    AudioSettings.Mobile methods missing from the metadata.
+  - Memory: limit about 4 GB (footprint + what iOS grants = 4,095 MiB), address space over 400 GB. So the
+    app's `increased-memory-limit` and `extended-virtual-addressing` entitlements are already granted by
+    the user's signing profile. GetMoreRam (which adds "Increased Memory Limit" to an App ID for
+    SideStore/AltStore-signed apps) would add nothing here.
+- **Next build:**
+  - **FPS counter** in the game view: frames presented per half second (`ub_unity_frames_presented`).
+  - **GL probe**: before the engine starts, a context of our own reports the extensions, the
+    glGetInternalformativ sample counts and framebuffer completeness for RGBA16F, R11F_G11F_B10F,
+    RGBA32F, RG16F, R16F and RGBA8. This shows whether ANGLE or Unity's caps logic refuses the format.

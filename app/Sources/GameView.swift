@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import Combine
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -94,18 +95,45 @@ struct GameScreen: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             GameView(onReady: onReady).ignoresSafeArea()
-            Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.35))
-                    .padding(10)
+            HStack(spacing: 6) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white.opacity(0.35))
+                }
+                FPSCounter()
             }
+            .padding(10)
         }
         .background(Color.black)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear { Orientation.request(.landscape) }
         .onDisappear { Orientation.request(.allButUpsideDown) }
+    }
+}
+
+/// Frames per second the screen got, over the last half second, from the engine's presents.
+struct FPSCounter: View {
+    @State private var fps: Double = 0
+    @State private var last: (frames: UInt, time: CFTimeInterval) = (0, 0)
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Text(String(format: "%.0f FPS", fps))
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.8))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 4))
+            .onReceive(timer) { _ in
+                let frames = UInt(ub_unity_frames_presented())
+                let now = CACurrentMediaTime()
+                if last.time > 0, now > last.time, frames >= last.frames {
+                    fps = Double(frames - last.frames) / (now - last.time)
+                }
+                last = (frames, now)
+            }
     }
 }
 

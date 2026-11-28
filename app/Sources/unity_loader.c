@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>  // free space before the APK is written
 #include <unistd.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -426,9 +427,35 @@ static char *inputs_text(void)
 // that <Game>_Data folder as assets/bin/Data/ (its il2cpp_data as Managed/, the Android layout;
 // without the Windows Plugins). A file named "unity default resources" in
 // unity_dir (from Unity's Android player) takes the place of the game's Windows copy.
+// Removes `dir` and everything under it; the bytes of the files removed.
+static uint64_t remove_tree(const char *dir)
+{
+    uint64_t bytes = 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char path[1100];
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (lstat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            bytes += remove_tree(path);
+        } else if (unlink(path) == 0) {
+            bytes += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    rmdir(dir);
+    return bytes;
+}
+
 static bool make_apk(const char *unity_dir, const char *game_data, char *apk, size_t apkcap)
 {
     g_nentries = 0;
+    char *sources = NULL;
+    char sources_stamp[1120] = "", have_sources[64] = "";
     snprintf(apk, apkcap, "%s/base.apk", unity_dir);
     char p[1100];
     snprintf(p, sizeof(p), "%s/classes.dex", unity_dir);
@@ -479,6 +506,32 @@ static bool make_apk(const char *unity_dir, const char *game_data, char *apk, si
             else
                 line("  unity default resources: none (the engine will not find its error shader)");
         }
+        // M8: the APK holds a full copy of the game (Snapshot!: 3.6 GB). If it was written from these
+        // same sources by this converter, it is used as it is: no conversion, no copies (run 101: the
+        // iPhone ran out of space, errno 28, with the game, its converted copies and the APK side by side).
+        sources = inputs_text();
+        snprintf(sources_stamp, sizeof(sources_stamp), "%s.sources", apk);
+        snprintf(have_sources, sizeof(have_sources), "import v%d\n", ub_shader_import_version());
+        {
+            struct stat sa;
+            FILE *sf = fopen(sources_stamp, "rb");
+            bool same = false;
+            if (sf && stat(apk, &sa) == 0) {
+                const size_t hn = strlen(have_sources), n = strlen(sources);
+                char *buf = malloc(hn + n + 2);
+                const size_t got = fread(buf, 1, hn + n + 1, sf);
+                same = got == hn + n && !memcmp(buf, have_sources, hn) && !memcmp(buf + hn, sources, n);
+                free(buf);
+            }
+            if (sf) fclose(sf);
+            if (same) {
+                line("APK up to date (game files unchanged since it was written): %s (%lld bytes)", apk,
+                     (long long)sa.st_size);
+                free(sources);
+                return true;
+            }
+        }
+        remove(sources_stamp);
         convert_shaders(unity_dir, before);
         int patched = 0;
         for (int i = before; i < g_nentries; i++) {
@@ -489,6 +542,23 @@ static bool make_apk(const char *unity_dir, const char *game_data, char *apk, si
         uint64_t bytes = 0;
         for (int i = before; i < g_nentries; i++) bytes += g_entries[i].size;
         line("  game data: %d files, %llu MiB as assets/bin/Data", g_nentries - before, (unsigned long long)(bytes >> 20));
+        // Enough room for the APK? An old one is replaced, so its size counts as free.
+        struct statvfs fs;
+        struct stat old_apk;
+        if (statvfs(unity_dir, &fs) == 0) {
+            uint64_t free_bytes = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
+            if (stat(apk, &old_apk) == 0) free_bytes += (uint64_t)old_apk.st_size;
+            const uint64_t need = bytes + (64ull << 20);
+            line("  storage: %llu MiB free, the APK needs about %llu MiB", (unsigned long long)(free_bytes >> 20),
+                 (unsigned long long)(need >> 20));
+            if (free_bytes < need) {
+                line("NOT ENOUGH STORAGE: free %llu MiB more on the iPhone (Settings > General > iPhone Storage), "
+                     "then start again. Converted files are kept, so the next start goes faster.",
+                     (unsigned long long)((need - free_bytes) >> 20));
+                free(sources);
+                return false;
+            }
+        }
     }
     char *want = inputs_text();
     char stamp[1110];
@@ -514,10 +584,22 @@ static bool make_apk(const char *unity_dir, const char *game_data, char *apk, si
             FILE *w = fopen(stamp, "wb");
             if (w) { fputs(want, w); fclose(w); }
         } else {
-            line("could not write %s (errno %d)", apk, errno);
+            const int err = errno;
+            line("could not write %s (errno %d%s)", apk, err, err == 28 ? ": the iPhone's storage is full" : "");
         }
     }
     free(want);
+    if (ok && game_data) {
+        // The converted copies are in the APK now: removed with their stamps (a stamp without its copy
+        // would read as "nothing to convert"). The sources stamp lets the next start skip all of it.
+        char dir[1100];
+        snprintf(dir, sizeof(dir), "%s/shaders", unity_dir);
+        uint64_t freed = remove_tree(dir);
+        line("  converted copies removed (%llu MiB freed; the APK holds them)", (unsigned long long)(freed >> 20));
+        FILE *w = fopen(sources_stamp, "wb");
+        if (w) { fputs(have_sources, w); fputs(sources, w); fclose(w); }
+    }
+    if (game_data) free(sources);
     return ok;
 }
 

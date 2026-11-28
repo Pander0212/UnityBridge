@@ -1667,3 +1667,17 @@ that its host checks are done).
   (libmain.so, libunity.so, `unity default resources`, classes.dex via D8 8.5.35) was rebuilt from Unity's
   macOS Android Support package 2022.3.62f3 (changeset 96770f904ca7) and handed over privately. Layout in the
   app's Documents folder: `Game/GameAssembly.dll`, `Game/Snapshot!_Data/`, `Unity/` (the four files).
+- **Run 100 on the device, Snapshot! (2026-11-28): black screen, the iPhone's storage full.** Every import
+  ran (116 files: shaders 16,286 programs as on the host, all bundles), then
+  `could not write .../Documents/Unity/base.apk (errno 28)`: ENOSPC. The APK holds a full copy of the game
+  data (151 files, 3,658 MiB). Next to it lay the game itself (about 2 GB) and the converted copies in
+  `Unity/shaders`. One bundle had already failed with "write failed" for the same reason. The engine never
+  started, so the screen stayed black.
+  - Fix (`make_apk`):
+    - An APK written from the same game files with the same import version is used as it is: no conversion,
+      no copy (`base.apk.sources`).
+    - Before writing, it checks the free space (statvfs). If there is too little, it logs exactly how many
+      MiB are missing (`NOT ENOUGH STORAGE`), and errno 28 is spelled out.
+    - After writing, the converted copies and their stamps are deleted, since the APK holds them.
+  - Space for Snapshot!: about 2 GB game + 3.6 GB APK for good; while converting, the copies on top for a
+    short while. The APK is close to the zip32 limit of 4 GiB.

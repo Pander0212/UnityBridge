@@ -1681,3 +1681,4 @@ that its host checks are done).
     - After writing, the converted copies and their stamps are deleted, since the APK holds them.
   - Space for Snapshot!: about 2 GB game + 3.6 GB APK for good; while converting, the copies on top for a
     short while. The APK is close to the zip32 limit of 4 GiB.
+- **IPA run 101** (b4a39d0: APK reused when the game is unchanged, free-space check, copies removed) built successfully.

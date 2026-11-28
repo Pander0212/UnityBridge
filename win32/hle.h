@@ -211,6 +211,11 @@ void GuestReturning();
 void GuestEntering();
 void GuestExited();
 void NoteGuestStack(uint64_t base, uint64_t limit);
+// M8: a host -> guest call starts (host sp at the call; where CallWin64 stores the address of the
+// guest stack slot reserved for the host frames above it, and its size) / ends. When this thread starts a collection, its host frames are copied into the
+// slots; another thread's are copied into its guest stack by GetThreadContext (Mach, Apple only).
+void PushHostEntry(uint64_t hostSp, const uint64_t* slotAt, uint64_t slotSize);
+void PopHostEntry();
 // The guest stack [limit, base) that holds `address`, from every NoteGuestStack so far (any thread):
 // VirtualQuery reports these as committed, so Boehm GC finds each thread's stack top.
 std::optional<std::pair<uint64_t, uint64_t>> GuestStackContaining(uint64_t address);

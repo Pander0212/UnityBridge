@@ -143,6 +143,10 @@ struct Win64Call final {
   std::array<std::uint64_t, 4> Gpr {};
   std::array<std::array<std::uint64_t, 2>, 4> Xmm {};
   std::span<const std::uint64_t> Stack {};
+  // UnityBridge (M8): bytes of guest stack kept free above the stack arguments, left as they are;
+  // their address is stored to *ReservedAt. The caller fills them later (the GC scans them).
+  std::uint64_t ReserveBytes {};
+  std::uint64_t* ReservedAt {};
 };
 
 class GuestEngine final {

@@ -18,6 +18,10 @@
 #include <vector>
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <cstring>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -86,15 +90,84 @@ struct ThreadState {
   uint64_t id {};
   std::mutex m;
   std::condition_variable resumed;
+  // M8: the host (ARM64) side, for the GC. The engine's threads keep managed objects in their own
+  // frames (an object being deserialized, run 101), which Boehm, scanning guest stacks only, never
+  // saw: it freed them while in use. `hostTop` is the top of this host thread's stack, `machThread`
+  // its Mach port (to stop it for a moment and read sp). `entries` are its host -> guest calls in
+  // progress, innermost last: the host sp at each, and the guest stack slot reserved above its
+  // arguments (FillOwnSlots copies the host frames there; only the owner thread touches them).
+  struct HostEntry { uint64_t sp; const uint64_t* slotAt; uint64_t size; };
+  uint64_t hostTop {};
+  uint32_t machThread {};
+  std::vector<HostEntry> entries;
 };
 
 std::shared_ptr<ThreadState>& CurrentState() {
   thread_local std::shared_ptr<ThreadState> state = [] {
     auto s = std::make_shared<ThreadState>();
     s->id = ThreadId();
+#if defined(__APPLE__)
+    s->hostTop = reinterpret_cast<uint64_t>(pthread_get_stackaddr_np(pthread_self()));
+    s->machThread = mach_thread_self();
+#endif
+    s->entries.reserve(16);
     return s;
   }();
   return state;
+}
+
+// The calling thread's host frames into the slots of its host -> guest calls in progress: the frames
+// between each call and the next outer one (or the stack top), as many as the slot holds, nearest
+// first. Run when this thread starts a collection (its SuspendThread calls), so that Boehm's scan of
+// its own guest stack covers the engine frames that called in.
+void FillOwnSlots(ThreadState& s) {
+  for (size_t i = s.entries.size(); i-- > 0;) {
+    const auto& e = s.entries[i];
+    const uint64_t slot = e.slotAt ? *e.slotAt : 0;
+    const uint64_t upper = i > 0 ? s.entries[i - 1].sp : s.hostTop;
+    if (!slot || !e.size || upper <= e.sp) continue;
+    const uint64_t n = std::min<uint64_t>((upper - e.sp) & ~uint64_t {7}, e.size);
+    std::memcpy(reinterpret_cast<void*>(slot), reinterpret_cast<const void*>(e.sp), n);
+    if (n < e.size) std::memset(reinterpret_cast<void*>(slot + n), 0, std::min<uint64_t>(e.size - n, 256));
+  }
+}
+
+// Another host thread's frames and registers, copied into its guest stack below `freeTop` (the
+// lowest live guest address; nothing of the guest's is below it while the thread is held outside
+// guest code), for Boehm to scan from the returned address up. 0 if there is no host side or no
+// room. The thread is stopped only for the copy: no locks or allocation meanwhile.
+uint64_t SnapshotHostFrames(ThreadState& s, uint64_t freeTop) {
+#if defined(__APPLE__)
+  if (!s.machThread || !s.hostTop) return 0;
+  const uint64_t limit = s.stackLimit.load();
+  if (thread_suspend(s.machThread) != KERN_SUCCESS) return 0;
+  arm_thread_state64_t st {};
+  mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+  uint64_t dst = 0;
+  if (thread_get_state(s.machThread, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&st), &count) == KERN_SUCCESS) {
+    const uint64_t sp = arm_thread_state64_get_sp(st) & ~uint64_t {7};
+    constexpr uint64_t kCap = uint64_t {1} << 20;
+    const uint64_t n = sp < s.hostTop ? std::min(s.hostTop - sp, kCap) : 0;
+    constexpr uint64_t kRegs = 33 * 8;  // x0-x28, fp, lr, sp, pc
+    const uint64_t at = (freeTop - 512 - n - kRegs) & ~uint64_t {15};
+    if (freeTop > limit && at > limit + (64u << 10) && at < freeTop) {
+      auto* regs = reinterpret_cast<uint64_t*>(at);
+      for (int i = 0; i < 29; ++i) regs[i] = st.__x[i];
+      regs[29] = reinterpret_cast<uint64_t>(arm_thread_state64_get_fp(st));
+      regs[30] = reinterpret_cast<uint64_t>(arm_thread_state64_get_lr(st));
+      regs[31] = sp;
+      regs[32] = 0;
+      if (n) std::memcpy(reinterpret_cast<void*>(at + kRegs), reinterpret_cast<const void*>(sp), n);
+      dst = at;
+    }
+  }
+  thread_resume(s.machThread);
+  return dst;
+#else
+  (void)s;
+  (void)freeTop;
+  return 0;
+#endif
 }
 
 // Blocks while the thread is suspended, then marks it running guest code.
@@ -334,6 +407,7 @@ uint64_t SuspendThread(CallContext& c) {
     if (Find<Thread>(c.Arg(0)) == nullptr) return SetError(ERROR_INVALID_HANDLE, 0xffffffffu);
     state = StateOf(c.Arg(0));
   }
+  FillOwnSlots(*CurrentState());  // the caller is stopping the world: its own engine frames for the scan
   if (!state) return 0;  // created suspended, not started: already held
   int previous;
   {
@@ -378,6 +452,9 @@ uint64_t GetThreadContext(CallContext& c) {
     } else {
       ctx->Rsp = state->stackBase.load();
     }
+    // M8: the thread's host frames and registers too, copied just below what Boehm scans anyway.
+    if (state != CurrentState() && state->suspendCount.load() > 0 && !state->inGuest.load())
+      if (const uint64_t at = SnapshotHostFrames(*state, ctx->Rsp)) ctx->Rsp = at;
   }
   ctx->ContextFlags = flags;
   ctx->SegCs = 0x33;
@@ -464,6 +541,15 @@ void GuestReturning() {
 void GuestEntering() { EnterGuestCode(*CurrentState()); }
 
 void GuestExited() { CurrentState()->inGuest.store(false); }
+
+void PushHostEntry(uint64_t hostSp, const uint64_t* slotAt, uint64_t slotSize) {
+  CurrentState()->entries.push_back({hostSp, slotAt, slotSize});
+}
+
+void PopHostEntry() {
+  auto& entries = CurrentState()->entries;
+  if (!entries.empty()) entries.pop_back();
+}
 
 namespace {
 std::mutex g_stacksMutex;

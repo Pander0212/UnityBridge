@@ -1682,3 +1682,25 @@ that its host checks are done).
   - Space for Snapshot!: about 2 GB game + 3.6 GB APK for good; while converting, the copies on top for a
     short while. The APK is close to the zip32 limit of 4 GiB.
 - **IPA run 101** (b4a39d0: APK reused when the game is unchanged, free-space check, copies removed) built successfully.
+- **Run 101 on the device, Snapshot! (2026-11-28): engine up, crash while loading the first scene.** The space
+  check worked (12.7 GB free, APK 4,187,409,600 bytes: just under the zip32 limit; 2.6 GB of copies removed).
+  Unity started (log, GLES via ANGLE, FMOD, 3 swaps), then crashed: `EXC_BAD_ACCESS` at
+  libunity+0x97fe38 (`strb w8, [x1]`) with x1 = 0x5fb500000011. That is the deserializer writing a bool
+  field into a managed object whose pointer is garbage. The caller walks the transfer commands of an
+  object it has just created.
+  - Diagnosis: Boehm (in GameAssembly) scans each thread's guest stack and its x86 registers only.
+    The engine's threads hold managed objects in their **ARM64** frames: an object being filled, its
+    script fields, lists. Boehm never saw those, so when a collection ran during the load, it freed
+    objects still in use. Milf Idle Life loads far less, which fits its rare late crashes.
+  - Fix:
+    - **Own frames (collecting thread):** every host -> guest call (BridgeCall, CallGuestNested) keeps a
+      slot on the guest stack above its arguments (`Win64Call::ReserveBytes`/`ReservedAt`, aetherps4):
+      256 KiB outermost, 64 KiB nested. It is filled only when the thread starts a collection (its
+      SuspendThread calls): the host frames between that call and the next outer one (`FillOwnSlots`).
+      Boehm's scan of its own stack then covers them.
+    - **Other threads:** GetThreadContext stops the host thread for a moment (Mach `thread_suspend`), reads
+      sp and x0-x30, and copies registers and host frames (up to 1 MiB) just below the guest stack that
+      Boehm scans anyway. Then it resumes the thread, with no locks or allocation in between. Rsp is
+      reported there; re-entry into guest code stays blocked until ResumeThread. A thread with no guest
+      frames (depth 0) used to be scanned not at all; now its host frames are.
+    - Host tests green (Linux: no Mach, no snapshot).

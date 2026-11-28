@@ -2491,7 +2491,8 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   // rsp = 8 (mod 16) the callee starts aligned like after a `call`; its shadow space and stack
   // arguments follow at entry + 8 and entry + 0x28.
   const std::uint64_t below = nested ? frame.gregs[FEXCore::X86State::REG_RSP] : idle->Request.Rsp;
-  const std::uint64_t needed = 0x18 + 8 * call.Stack.size() + 0x80;
+  const std::uint64_t reserve = (call.ReserveBytes + 15) & ~std::uint64_t {15};
+  const std::uint64_t needed = 0x18 + 8 * call.Stack.size() + 16 + reserve + 0x80;
   if (below < needed) {
     std::fprintf(stderr, "UB_FEX CallWin64(%#llx): guest stack at %#llx too low (%s)\n",
                  static_cast<unsigned long long>(call.Rip), static_cast<unsigned long long>(below),
@@ -2510,6 +2511,7 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
     }
     std::memcpy(reinterpret_cast<void*>(args), call.Stack.data(), 8 * call.Stack.size());
   }
+  if (call.ReservedAt) *call.ReservedAt = reserve ? (args + 8 * call.Stack.size() + 15) & ~std::uint64_t {15} : 0;
 
   // Nested, the syscall handler restores the caller's registers from its HleCallFrame after Invoke;
   // only rip is put back here.

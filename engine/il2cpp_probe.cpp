@@ -299,11 +299,28 @@ uint64_t RunGuestThread(uintptr_t start, uint64_t parameter) {
   return code;
 }
 
+// M8: a host -> guest call keeps a guest stack slot for the host frames above it (filled only when
+// this thread starts a collection, Win32::PushHostEntry), so that the GC sees the engine's objects.
+constexpr uint64_t kHostSlotOuter = uint64_t {256} << 10, kHostSlotNested = uint64_t {64} << 10;
+
+struct HostEntryScope {
+  uint64_t slot = 0;
+  explicit HostEntryScope(AetherPS4::Fex::Win64Call& call, uint64_t size) {
+    call.ReserveBytes = size;
+    call.ReservedAt = &slot;
+    Win32::PushHostEntry(reinterpret_cast<uint64_t>(__builtin_frame_address(0)), &slot, size);
+  }
+  ~HostEntryScope() { Win32::PopHostEntry(); }
+  HostEntryScope(const HostEntryScope&) = delete;
+  HostEntryScope& operator=(const HostEntryScope&) = delete;
+};
+
 uint64_t CallGuestNested(uintptr_t function, std::span<const uint64_t> arguments) {
   AetherPS4::Fex::Win64Call call;
   call.Rip = function;
   for (size_t i = 0; i < arguments.size() && i < 4; ++i) call.Gpr[i] = arguments[i];
   if (arguments.size() > 4) call.Stack = arguments.subspan(4);
+  HostEntryScope entry(call, kHostSlotNested);
   Win32::GuestEntering();
   auto run = g_engine->CallWin64(nullptr, call);
   Win32::GuestExited();
@@ -340,6 +357,7 @@ uint64_t BridgeCall(uintptr_t target, const uint64_t (&args)[8]) {
     }
     thread = t_bridgeGuest->thread;
   }
+  HostEntryScope entry(call, thread ? kHostSlotOuter : kHostSlotNested);
   Win32::GuestEntering();
   auto run = g_engine->CallWin64(thread, call);
   Win32::GuestExited();

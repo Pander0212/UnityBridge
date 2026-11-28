@@ -1783,3 +1783,4 @@ that its host checks are done).
     - Open risks: Unity's GLES-built shaders from the Android `unity default resources` (now under D3D
       rules), viewport/scissor rectangles inside render targets, culling (EXT_clip_control flips the
       front face along with y, by its spec).
+- **IPA run 107** (390cb59: D3D render target conventions) built successfully.

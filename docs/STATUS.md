@@ -1663,3 +1663,7 @@ that its host checks are done).
     `unity_Builtins0Array_Type`, `unity_Builtins0Array[UNITY_RUNTIME_INSTANCING_ARRAY_SIZE]` in the uniform
     block, indexed per instance (`[u_xlati0 / 8]`, 128-byte stride).
 - **IPA run 100** (9981855: instancing structs too) built successfully.
+- **Player files supplied again** (2026-11-28): the user reinstalled UB Probe. The Unity folder for Snapshot!
+  (libmain.so, libunity.so, `unity default resources`, classes.dex via D8 8.5.35) was rebuilt from Unity's
+  macOS Android Support package 2022.3.62f3 (changeset 96770f904ca7) and handed over privately. Layout in the
+  app's Documents folder: `Game/GameAssembly.dll`, `Game/Snapshot!_Data/`, `Unity/` (the four files).

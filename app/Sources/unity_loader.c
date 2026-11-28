@@ -26,6 +26,7 @@
 #include "husk-tl-jni-internal.h"  // tl_jclass's natives, for the Unity 6 initJni diagnosis
 #include "husk-tl-ld.h"
 #include "husk-tl-unity.h"
+#include "husk-tl-xmem.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -211,6 +212,62 @@ static const unsigned char *w_glGetString(unsigned name)
     return (const unsigned char *)out;
 }
 
+// M8: Direct3D's conventions for render targets (run 106: the scene green, black became bright green:
+// PostProcessing's colour-grading LUT baked with its green axis upside down). The game's shaders are
+// D3D11 programs: UNITY_UV_STARTS_AT_TOP is compiled into them (PostProcessing's fullscreen triangle
+// flips v, ComputeScreenPos takes -1), and they expect what Unity does on D3D, Metal and Vulkan: the
+// projection inverted while rendering into a RenderTexture, _ProjectionParams.x = -1 then, and clip
+// y = +1 landing on the target's first row. Unity's GLES device does neither, because it sets
+// GraphicsCaps.usesOpenGLTextureCoords (caps +0xe0; SystemInfo.graphicsUVStartsAtTop reads it).
+// So: that flag is set to 0 in libunity (the store at +0xf5d9c4), and while a framebuffer object is
+// bound for drawing, clip control puts the origin at the upper left (EXT_clip_control). A
+// RenderTexture's rows then come out as on D3D, and the screen (framebuffer 0) stays as it is.
+#define UB_UNITY_UVTOP_STORE 0xf5d9c4u  /* libunity 2022.3.62f3: mov w9, #1 before strb w9, [x27, #0xe0] */
+static bool g_d3d_conventions;
+static void (*r_glBindFramebuffer)(unsigned, unsigned);
+static void (*p_glClipControl)(unsigned, unsigned);
+static int g_clip_upper = -1;
+
+static void w_glBindFramebuffer(unsigned target, unsigned fb)
+{
+    r_glBindFramebuffer(target, fb);
+    if (!g_d3d_conventions || (target != 0x8D40 /* GL_FRAMEBUFFER */ && target != 0x8CA9 /* GL_DRAW_FRAMEBUFFER */)) return;
+    if (!p_glClipControl && g_bionic_dlsym) {
+        p_glClipControl = (void (*)(unsigned, unsigned))g_bionic_dlsym(g_gl_handle, "glClipControlEXT");
+        line("gl: glClipControlEXT %s: render targets drawn with the upper-left origin", p_glClipControl ? "found" : "MISSING");
+        if (!p_glClipControl) g_d3d_conventions = false;
+        if (!p_glClipControl) return;
+    }
+    const int upper = fb != 0;
+    if (upper == g_clip_upper) return;
+    p_glClipControl(upper ? 0x8CA2 /* GL_UPPER_LEFT */ : 0x8CA1 /* GL_LOWER_LEFT */, 0x935E /* GL_NEGATIVE_ONE_TO_ONE */);
+    g_clip_upper = upper;
+}
+
+// The flag's store in libunity, rewritten to store 0. Only when the instruction is the one expected
+// (this exact libunity build); else nothing changes.
+static void patch_uv_starts_at_top(tl_lib *unity)
+{
+    if (!unity) return;
+    uint32_t *at = (uint32_t *)((uint8_t *)tl_ld_lib_base(unity) + UB_UNITY_UVTOP_STORE);
+    const uint32_t want = 0x52800029u;  /* mov w9, #1 */
+    if (*at != want) { line("D3D conventions: libunity+%#x holds %#x, not mov w9,#1: left as it is", UB_UNITY_UVTOP_STORE, *at); return; }
+    const uint32_t patched = 0x52800009u;  /* mov w9, #0 */
+    if (tl_xmem_contains(at) && tl_xmem_is_rx(at)) {
+        *(volatile uint32_t *)((uint8_t *)at + tl_xmem_delta()) = patched;
+        tl_xmem_flush(at, 4);
+    } else {
+        const uintptr_t page = (uintptr_t)at & ~(uintptr_t)16383;
+        if (mprotect((void *)page, 16384, PROT_READ | PROT_WRITE) != 0) { line("D3D conventions: cannot write libunity's code (errno %d)", errno); return; }
+        *at = patched;
+        mprotect((void *)page, 16384, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)at, (char *)at + 4);
+    }
+    g_d3d_conventions = *at == patched;
+    line("D3D conventions: %s (GraphicsCaps.usesOpenGLTextureCoords = 0, render targets drawn upper-left)",
+         g_d3d_conventions ? "on" : "patch did not take");
+}
+
 static void *ub_dlsym(void *handle, const char *name)
 {
     if (handle == &g_il2cpp_handle) {
@@ -224,6 +281,11 @@ static void *ub_dlsym(void *handle, const char *name)
         g_gl_handle = handle;
         r_glGetInternalformativ = (void (*)(unsigned, unsigned, unsigned, int, int *))r;
         return (void *)w_glGetInternalformativ;
+    }
+    if (r && name && !strcmp(name, "glBindFramebuffer")) {
+        if (!g_gl_handle) g_gl_handle = handle;
+        r_glBindFramebuffer = (void (*)(unsigned, unsigned))r;
+        return (void *)w_glBindFramebuffer;
     }
     if (r && name && !strcmp(name, "glGetString")) {
         r_glGetString = (const unsigned char *(*)(unsigned))r;
@@ -1261,6 +1323,7 @@ static bool start(const char *apk, const char *app_data, const char *frames)
     tl_lib *unity = tl_ld_find_lib("libunity.so"), *mainlib = tl_ld_find_lib("libmain.so");
     line("libmain.so %s, libunity.so %s", mainlib ? "loaded" : "not loaded", unity ? "loaded" : "not loaded");
     if (unity) line("  libunity.so at %p, JNI_OnLoad %p", tl_ld_lib_base(unity), tl_ld_sym(unity, "JNI_OnLoad"));
+    patch_uv_starts_at_top(unity);
     line("unresolved imports (bound to logging stubs): %zu", tl_ld_unresolved_count());
     return started && unity;
 }

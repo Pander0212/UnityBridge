@@ -1762,3 +1762,24 @@ that its host checks are done).
     GL_RENDERER with "Apple" written as "Metal".
   - User's FPS counter: 16-24 FPS in the menus (run 103 by the log: about 8).
 - **IPA run 106** (f4f949a: vendor strings without "Apple") built successfully.
+- **Run 106 on the device (2026-11-28): the scene draws, but green; 6 FPS in the game.**
+  - The vendor fix worked: no "not supported" warnings, the 3D scene renders. The world is green, the UI
+    right. Black (empty background) became bright green, brown floors green, pink stayed pink. That is
+    the green axis of PostProcessing's colour-grading LUT upside down.
+  - Cause: the game's shaders are D3D11 programs, built with UNITY_UV_STARTS_AT_TOP. PostProcessing's
+    fullscreen triangle flips v, so on GL each pass drew upside down, and the LUT baker, which makes
+    colours from v, inverted green. Unity's GLES device keeps GraphicsCaps.usesOpenGLTextureCoords (caps
+    +0xe0, read by SystemInfo.graphicsUVStartsAtTop; found through the icall table: names at
+    libunity+0x1777018, functions at +0x177db50, 0xd67 of them) and therefore never inverts the
+    projection for RenderTextures, as D3D/Metal/Vulkan do.
+  - Fix:
+    - The caps store (libunity+0xf5d9c4, `mov w9,#1` -> `mov w9,#0`) is patched after the library loads,
+      only if the instruction is the expected one. It is written through Husk's writable view of the code,
+      or with mprotect.
+    - The engine's `glBindFramebuffer` (dlsym-interposed) switches EXT_clip_control: upper-left origin
+      while a framebuffer object is bound for drawing, lower-left for the screen. Clip y = +1 then lands
+      on a render target's first row, as on D3D. With Unity's inverted projection, a RenderTexture's rows
+      come out as before, and the D3D-built passes line up.
+    - Open risks: Unity's GLES-built shaders from the Android `unity default resources` (now under D3D
+      rules), viewport/scissor rectangles inside render targets, culling (EXT_clip_control flips the
+      front face along with y, by its spec).

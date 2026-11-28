@@ -2491,6 +2491,7 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   // rsp = 8 (mod 16) the callee starts aligned like after a `call`; its shadow space and stack
   // arguments follow at entry + 8 and entry + 0x28.
   const std::uint64_t below = nested ? frame.gregs[FEXCore::X86State::REG_RSP] : idle->Request.Rsp;
+  const std::uint64_t belowRspForRestore = frame.gregs[FEXCore::X86State::REG_RSP];
   const std::uint64_t reserve = (call.ReserveBytes + 15) & ~std::uint64_t {15};
   const std::uint64_t needed = 0x18 + 8 * call.Stack.size() + 16 + reserve + 0x80;
   if (below < needed) {
@@ -2529,6 +2530,10 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
                                                ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
 
   const auto savedRip = frame.rip;
+  // UnityBridge (M8): nested, the caller's rsp too. The syscall handler restores it only when the
+  // import returns, so several nested calls within one import each started lower than the last (run
+  // 102: UnityMain's 64 MiB guest stack used up after about a thousand callbacks in one InternalCall).
+  const auto savedRsp = belowRspForRestore;
   BridgeSyscallHandler::InvocationState local;
   auto& invocation = nested ? local : idle->Invocation;
   {
@@ -2539,7 +2544,10 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
                                          ImplState->Syscalls.get()};
     ImplState->Context->HandleCallback(native, call.Rip);
   }
-  if (ImplState->Syscalls->FailureResult(invocation)) return *ImplState->Syscalls->FailureResult(invocation);
+  if (ImplState->Syscalls->FailureResult(invocation)) {
+    if (nested) frame.gregs[FEXCore::X86State::REG_RSP] = savedRsp;
+    return *ImplState->Syscalls->FailureResult(invocation);
+  }
 
   Core::GuestExecutionState result;
   result.FirstRip = call.Rip;
@@ -2553,6 +2561,7 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   for (size_t index = 0; index < xmm.size(); ++index) std::memcpy(result.Xmm[index].data(), &xmm[index], sizeof(xmm[index]));
   result.StopReason = Core::GuestStopReason::Returned;
   frame.rip = savedRip;
+  if (nested) frame.gregs[FEXCore::X86State::REG_RSP] = savedRsp;
   return result;
 }
 

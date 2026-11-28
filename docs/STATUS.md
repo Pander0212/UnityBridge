@@ -1705,3 +1705,16 @@ that its host checks are done).
       frames (depth 0) used to be scanned not at all; now its host frames are.
     - Host tests green (Linux: no Mach, no snapshot).
 - **IPA run 102** (73f3949: GC scans the engine threads' ARM64 frames) built successfully, so the Apple code compiles.
+- **Run 102 on the device, Snapshot! (2026-11-28): start screen visible, then a crash.** The APK was reused
+  ("game files unchanged"), so the start was fast. The GC crash of run 101 is gone: the loading screen
+  showed, the game ran its start code ("[Load] No save exists for slot 0", ZipRunGuard noted a missing
+  MessageBox and carried on), 5 frames presented. Then every bridge call from UnityMain failed with
+  `stack arguments ... not writable (nested, rsp 0x138a68318)`: 2,500 times, with rsp 0x318 above the
+  bottom of its 64 MiB guest stack. A NULL from one of them crashed the engine (libunity, fault address 0).
+  - Cause: an old leak in CallWin64, made large by run 102's slots. A nested call sets the caller's guest
+    rsp to its own entry rsp and leaves it there. The syscall handler restores it only when the import
+    returns, so every further nested call within the same import started lower. Before, about 0x120 bytes
+    a call (hundreds of thousands of callbacks to fill 64 MiB); with a 64 KiB slot per call, about a thousand.
+  - Fix (aetherps4 `CallWin64`): nested, the caller's rsp is restored after the call (and on failure).
+  - Also seen: `Hidden/VideoDecodeAndroid` is missing (the video shaders of Unity's Android player).
+    Expected; the video work comes next.

@@ -59,7 +59,7 @@ struct Layout {
 };
 Layout LayOut(const Signature& signature, const uint64_t* raw);
 
-constexpr size_t kMaxThunks = 2048;  // Fellworld registers ~1,371 engine InternalCalls (M1)
+constexpr size_t kMaxThunks = 12288;  // Fellworld registers ~1,371 InternalCalls (M1); Unity 2019.2 ~9,800 (M10)
 
 // Binds the reverse thunks to the runtime that owns the guest stubs. Clears earlier thunks.
 void Init(Win32::Runtime* runtime);

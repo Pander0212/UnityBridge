@@ -2289,3 +2289,24 @@ that its host checks are done).
   - **Unity 2019.2.15f1 player for the user:** classes.dex, libmain.so, libunity.so and unity default
     resources from Unity's download (il2cpp arm64). It stays local, never in the repository.
 - **IPA run 137** (87da643: Mono mode on the device; run 136 failed on a syntax slip in the loader) built.
+- **Run 137 on the device (2026-11-29): the first Mono run gets far.**
+  - The app takes the Mono path: `game: Unity 2019.2.15f1, Mono; player folder Unity-2019.2.15f1`, and
+    loads mono-2.0-bdwgc.dll under FEX.
+  - Unity 2019.2.15f1 starts (`Built from '2019.2/staging' branch ... Scripting Backend 'il2cpp'`), and
+    the D3D-conventions patch for 2019.2 applies.
+  - Shaders convert on the device: 1,899 + 49 + 64 + 32 + 190 GLES3 programs.
+  - **Mono runs under FEX:** il2cpp_init starts the JIT and opens 104 assemblies. JIT code runs (Mono's
+    class loading, System.Core).
+  - EGL: Unity 2019 asks for GLES 3.2 and 3.1 first (refused by ANGLE), then gets 3.0 contexts and a
+    window surface.
+  - **It ended in a Mono assertion:** `mono_class_from_mono_type: implement me 0xffffffcd` (class.c:6603).
+    Cause: `il2cpp_class_enum_basetype` returned a class where il2cpp returns the underlying *type*, so
+    every enum icall parameter was classified from a class's bytes ("type 205") and handed to Mono as a
+    type. Fixed.
+  - **The thunk table was full** (2,048): Unity 2019.2 registers ~7,350 icalls. `IcallBridge::kMaxThunks`
+    is now 12,288.
+  - Host checks:
+    - an enum's underlying type is I4;
+    - QualitySettings.shadows (enum argument and result) goes through thunks;
+    - **all 7,346 icall names** in libunity 2019.2 (`UB_ICALL_NAMES=<file>`) register: 7,336 bridged,
+      15 not in the game's assemblies, 0 not bridgeable.

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -35,6 +36,10 @@ template <typename F> F Fn(const char* name) {
 
 // Stand-ins for libunity's InternalCalls (native functions: System V here, AAPCS64 on the device).
 float FakeGammaToLinear(float x) { return x * 2.0f + 0.25f; }
+int g_shadows = 0;
+int FakeGetShadows() { return 2; }
+void FakeSetShadows(int v) { g_shadows = v; }
+
 int FakeClosestPowerOfTwo(int v) {
   if (v < 0) {  // as Unity does: a managed exception from inside the InternalCall
     auto fromName = reinterpret_cast<void* (*)(void*, const char*, const char*, const char*)>(MonoIl2cpp::Symbol("il2cpp_exception_from_name_msg"));
@@ -62,6 +67,17 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
   auto addIcall = Fn<void (*)(const char*, const void*)>("il2cpp_add_internal_call");
   addIcall("UnityEngine.Mathf::GammaToLinearSpace", reinterpret_cast<const void*>(&FakeGammaToLinear));
   addIcall("UnityEngine.Mathf::ClosestPowerOfTwo", reinterpret_cast<const void*>(&FakeClosestPowerOfTwo));
+  addIcall("UnityEngine.QualitySettings::get_shadows", reinterpret_cast<const void*>(&FakeGetShadows));
+  addIcall("UnityEngine.QualitySettings::set_shadows", reinterpret_cast<const void*>(&FakeSetShadows));
+  // UB_ICALL_NAMES=<file>: every InternalCall name libunity registers (one a line), with a stand-in
+  // function, to see how many the layer can bridge and why the others fail.
+  if (const char* list = std::getenv("UB_ICALL_NAMES")) {
+    std::ifstream in(list);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line)) if (!line.empty()) { addIcall(strdup(line.c_str()), reinterpret_cast<const void*>(&FakeGetShadows)); ++n; }
+    std::printf("  %d icall names from %s\n", n, list);
+  }
   addIcall("UnityEngine.NoSuchClass::Nothing", reinterpret_cast<const void*>(&FakeClosestPowerOfTwo));
 
   using V = void*;
@@ -222,6 +238,11 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
   V vtableAsClass = *static_cast<V*>(s);
   Check(std::string(className(vtableAsClass)) == "String", "an object's vtable works as its class handle");
 
+  // An enum's underlying type is a type (QualitySettings' ShadowQuality: int).
+  V shadowQ = classFromName(core, "UnityEngine", "ShadowQuality");
+  V base = shadowQ ? Fn<V (*)(V)>("il2cpp_class_enum_basetype")(shadowQ) : nullptr;
+  Check(base && Fn<int (*)(V)>("il2cpp_type_get_type")(base) == 0x08, "class_enum_basetype gives the underlying type (I4)");
+
   // InternalCalls: managed code calls the native functions through the reverse thunks.
   V mathf = classFromName(core, "UnityEngine", "Mathf");
   V g2l = mathf ? methodFromName(mathf, "GammaToLinearSpace", 1) : nullptr;
@@ -243,6 +264,14 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
   Check(exc && std::strstr(text, "negative from the icall"), "exception raised inside an icall reaches the managed caller");
   ir = invoke(cpot, nullptr, iargs, &exc);
   Check(ir && *static_cast<int32_t*>(unbox(ir)) == 1005, "the thread is fine after it (icall again)");
+  V qs = classFromName(core, "UnityEngine", "QualitySettings");
+  V getSh = qs ? methodFromName(qs, "get_shadows", 0) : nullptr;
+  V setSh = qs ? methodFromName(qs, "set_shadows", 1) : nullptr;
+  V shr = getSh ? invoke(getSh, nullptr, nullptr, &exc) : nullptr;
+  int32_t newShadows = 1;
+  V sargs[1] = {&newShadows};
+  if (setSh) invoke(setSh, nullptr, sargs, &exc);
+  Check(shr && *static_cast<int32_t*>(unbox(shr)) == 2 && g_shadows == 1, "icalls with enum argument and result (QualitySettings.shadows)");
   Check(Fn<void* (*)(const char*)>("il2cpp_resolve_icall")("UnityEngine.Mathf::ClosestPowerOfTwo") ==
             reinterpret_cast<void*>(&FakeClosestPowerOfTwo), "resolve_icall gives the registered function");
 

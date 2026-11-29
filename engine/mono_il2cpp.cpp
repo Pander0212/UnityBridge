@@ -254,10 +254,8 @@ bool ClassIsAbstract(const void* k) { return M(mono_unity_class_is_abstract, AsC
 bool ClassIsGeneric(const void* k) { return M(mono_class_is_generic, AsClass(k)) & 0xff; }
 bool ClassIsInflated(const void* k) { return M(mono_class_is_inflated, AsClass(k)) & 0xff; }
 bool ClassIsBlittable(const void* k) { return M(mono_class_is_blittable, AsClass(k)) & 0xff; }
-uint64_t ClassEnumBasetype(const void* k) {
-  const uint64_t t = M(mono_class_enum_basetype, AsClass(k));
-  return t ? M(mono_class_from_mono_type, t) : 0;
-}
+// il2cpp_class_enum_basetype gives the underlying *type* (const Il2CppType*), as Mono's does.
+uint64_t ClassEnumBasetype(const void* k) { return M(mono_class_enum_basetype, AsClass(k)); }
 int32_t ClassInstanceSize(const void* k) { return static_cast<int32_t>(M(mono_class_instance_size, AsClass(k))); }
 int32_t ClassValueSize(const void* k, uint32_t* align) { return static_cast<int32_t>(M(mono_class_value_size, AsClass(k), U(align))); }
 int ClassArrayElementSize(const void* k) { return static_cast<int>(M(mono_class_array_element_size, AsClass(k))); }
@@ -497,7 +495,10 @@ void RegisterIcallThunk(const char* name, void* fn) {
   if (!sig) {
     const bool absent = error.find("in the metadata") != std::string::npos;  // stripped or never declared
     if (absent) ++g_icallStats.absent;
-    else if (g_icallStats.failed++ < 20) Log("icall %s not bridged: %s", name, error.c_str());
+    else {
+      static const bool all = std::getenv("UB_MONO_ICALL_LOG") != nullptr;
+      if (g_icallStats.failed++ < 20 || all) Log("icall %s not bridged: %s", name, error.c_str());
+    }
     return;
   }
   const auto stub = IcallBridge::Make(reinterpret_cast<uintptr_t>(fn), *sig);

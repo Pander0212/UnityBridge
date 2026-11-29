@@ -278,8 +278,21 @@ static void w_glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1, int dx0, int
     r_glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
 }
 
+// Run 120: the footprint grew ~1 MiB/s in small malloc blocks (VM tag 2: 80 MiB at 1 min, 764 MiB at
+// 18 min) until iOS ended the app at ~4 GB. ANGLE's Metal backend autoreleases objects every frame
+// (command buffers, descriptors), and Unity's GL worker is a plain pthread with no autorelease pool
+// that is ever drained. So the thread that draws gets one, emptied each time it binds the window
+// (once a frame, for the copy to the screen), between GL calls, where a run loop would drain it.
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *pool);
+static __thread void *t_gl_pool;
+
 static void w_glBindFramebuffer(unsigned target, unsigned fb)
 {
+    if (fb == 0 && (target == 0x8D40 || target == 0x8CA9)) {
+        if (t_gl_pool) objc_autoreleasePoolPop(t_gl_pool);
+        t_gl_pool = objc_autoreleasePoolPush();
+    }
     r_glBindFramebuffer(target, fb);
     if (target == 0x8D40 /* GL_FRAMEBUFFER */ || target == 0x8CA8 /* GL_READ_FRAMEBUFFER */) g_read_fbo = fb;
     if (target == 0x8D40 || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) g_draw_fbo = fb;

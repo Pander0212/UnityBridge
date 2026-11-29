@@ -1929,3 +1929,13 @@ that its host checks are done).
     - The game renders at 85 % of the view's pixels (`GameLayerView.renderScale`; Core Animation scales the
       drawable up; touches use the same scale): about 28 % fewer pixels for the GPU.
 - **IPA run 120** (72ffe7b: memory by tag every 2 min, 85 % render scale) built.
+- **Run 120 on the device (2026-11-29): ended again near 18 minutes; the memory log shows why.**
+  - Graphics memory (VM tag 100) levels off at ~1.77 GB after the first minute, and Unity's own (tag 0,
+    dirty) at ~1.31 GB.
+  - Small malloc blocks (tag 2) grow steadily: 80 MiB at 1 minute, 170 at 5, 410 at ~11, 595 at ~13, 764
+    at ~16. That is ~1 MiB/s, until the footprint reached 4,001 MiB with 94 MiB left, and iOS ended the app.
+  - Cause (most likely): ANGLE's Metal backend autoreleases objects every frame, and Unity's GL worker is a
+    plain pthread whose autorelease pool is never drained.
+  - Fix: the engine's glBindFramebuffer (interposed), when it binds the window (once a frame, for the copy
+    to the screen), pops the thread's previous autorelease pool and pushes a new one. This is outside any
+    GL call, where a run loop would drain.

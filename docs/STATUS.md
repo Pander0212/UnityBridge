@@ -2100,3 +2100,11 @@ that its host checks are done).
   - Audio tracks are listed by default on Apple platforms (still hidden on the host, where no backend
     decodes them).
 - **IPA run 130** (badfedb: Husk's audio output installed, AAC for videos) built.
+- **Run 130 on the device (2026-11-29): sound works** (the user: "had sound, and I think in the videos too").
+  - `audio: output running, 48000 Hz, 2 channel(s)`: FMOD's output reaches the speaker.
+  - The teaser's AAC track is listed and its codec configured, but it gets no input (0 frames). That is
+    Unity's choice: `ConsumeInputBuffers` (+0xdf3e4c) skips an audio track's samples unless that track's
+    decoder is enabled (+0x5c, set by `EnableAudioDecoding`, i.e. by the VideoPlayer's audio output mode).
+    The game evidently plays this clip without its own sound. The AAC path stays in place for clips that
+    use it.
+  - ~22,000 frames, 18 quarter-second drops, footprint flat at 2.38-2.51 GB.

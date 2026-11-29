@@ -2310,3 +2310,4 @@ that its host checks are done).
     - QualitySettings.shadows (enum argument and result) goes through thunks;
     - **all 7,346 icall names** in libunity 2019.2 (`UB_ICALL_NAMES=<file>`) register: 7,336 bridged,
       15 not in the game's assemblies, 0 not bridgeable.
+- **IPA run 138** (250fa09: enum base type, 12,288 icall thunks) built.

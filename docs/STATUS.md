@@ -1967,3 +1967,9 @@ that its host checks are done).
   malloc keeps after frees (iOS 26's allocator). Next: samples of any size, and each malloc zone's own
   statistics (size in use, blocks, size allocated from the system) in the report.
 - **IPA run 125** (7d2a4c9: all sizes sampled, zone statistics) built.
+- **Run 125 (2026-11-29): a real leak of small blocks.** DefaultMallocZone: 171 MiB in use (1.59 M blocks)
+  -> 301 (3.97 M) -> 429 (6.36 M) -> 527 (8.18 M) -> 597 MiB (9.49 M), every ~2 minutes. In use tracks
+  allocated from the system, so it is not fragmentation. That is ~10,000 blocks a second of ~50-70 bytes
+  that are never freed. The growing sites printed as "other" (the profiler's 256-name table was full),
+  and the 262 k sample slots overflowed. Next: sites printed as library+offset (with symbol) without the
+  name table, 1 M slots, 1 in 64 sampling.

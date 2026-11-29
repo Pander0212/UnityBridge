@@ -1684,7 +1684,7 @@ static void prof_report(int which, const char *who)
 #include <malloc/malloc.h>
 typedef void (malloc_logger_t)(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t result, uint32_t skip);
 extern malloc_logger_t *malloc_logger;
-#define LEAK_SLOTS (1u << 18)
+#define LEAK_SLOTS (1u << 20)
 #define LEAK_SITES 65536u
 typedef struct { uintptr_t ptr; uint32_t size, site; } leak_slot;
 typedef struct { uintptr_t pc[3]; uint64_t live; uint32_t n; } leak_site;
@@ -1733,7 +1733,7 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
         }
         os_unfair_lock_unlock(&g_leak_lock);
     }
-    if (!made || !size || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 15)) return;
+    if (!made || !size || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 63)) return;
     uintptr_t pc[3] = {0, 0, 0};
     int got = 0;
     // Run 122: a FEX thread's frame chain held garbage (fp 0xffff...ff0) and reading it faulted. Only
@@ -1791,7 +1791,32 @@ static void leak_start(void)
         }
     }
     malloc_logger = leak_logger;
-    line("leak finder: sampling allocations of any size (1 in 16)");
+    line("leak finder: sampling allocations of any size (1 in 64)");
+}
+
+// Run 125: the growing site printed as "other" (the profiler's name table was full). A return address
+// as library+offset (and symbol where there is one), not interned.
+static void leak_describe(uintptr_t pc, char *out, size_t cap)
+{
+    if (!pc || pc == 1) { snprintf(out, cap, "-"); return; }
+    const char *lib = NULL;
+    const void *sa = NULL;
+    const char *sym = tl_ld_symbol_at((const void *)pc, &lib, &sa);
+    if (lib) {
+        const char *slash = strrchr(lib, '/');
+        const char *base = slash ? slash + 1 : lib;
+        tl_lib *l = tl_ld_find_lib(base);
+        snprintf(out, cap, "%s+%#lx%s%.60s", base, l ? (unsigned long)(pc - (uintptr_t)tl_ld_lib_base(l)) : 0ul, sym ? " " : "", sym ? sym : "");
+        return;
+    }
+    Dl_info di;
+    if (dladdr((const void *)pc, &di) && di.dli_fname) {
+        const char *slash = strrchr(di.dli_fname, '/');
+        snprintf(out, cap, "%s:%.70s+%#lx", slash ? slash + 1 : di.dli_fname, di.dli_sname ? di.dli_sname : "?",
+                 (unsigned long)(pc - (uintptr_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase)));
+        return;
+    }
+    snprintf(out, cap, "%#lx%s", (unsigned long)pc, tl_xmem_contains((const void *)pc) ? " (Husk code region)" : " (JIT code or unknown)");
 }
 
 static void leak_report(void)
@@ -1812,8 +1837,8 @@ static void leak_report(void)
     }
     const uint64_t total = g_leak_live_total, dropped = g_leak_dropped;
     os_unfair_lock_unlock(&g_leak_lock);
-    line("leak finder: ~%llu MiB live in all samples (x16), %llu samples dropped (tables full)",
-         (unsigned long long)((total * 16) >> 20), (unsigned long long)dropped);
+    line("leak finder: ~%llu MiB live in all samples (x64), %llu samples dropped (tables full)",
+         (unsigned long long)((total * 64) >> 20), (unsigned long long)dropped);
     // Run 124: the sampled live total stayed at ~121 MiB while tag 2 grew to 894 MiB. Each malloc zone's
     // own count tells a leak (in use grows) from memory malloc keeps after frees (allocated grows).
     vm_address_t *zones = NULL;
@@ -1830,11 +1855,13 @@ static void leak_report(void)
         }
     }
     for (int k = 0; k < TOP && top[k].live; k++) {
-        g_prof_symbols = true;
-        const char *a = prof_where(top[k].pc[0]), *b = prof_where(top[k].pc[1]), *c = prof_where(top[k].pc[2]);
-        g_prof_symbols = false;
-        line("leak finder: ~%llu MiB live (%u samples x16) from %s <- %s <- %s", (unsigned long long)((top[k].live * 16) >> 20),
-             top[k].n, a, b, c);
+        char a[160], b[160], c[160];
+        leak_describe(top[k].pc[0], a, sizeof(a));
+        leak_describe(top[k].pc[1], b, sizeof(b));
+        leak_describe(top[k].pc[2], c, sizeof(c));
+        line("leak finder: ~%llu MiB live (%u samples x64, ~%llu bytes each) from %s <- %s <- %s",
+             (unsigned long long)((top[k].live * 64) >> 20), top[k].n,
+             (unsigned long long)(top[k].n ? top[k].live / top[k].n : 0), a, b, c);
     }
 }
 

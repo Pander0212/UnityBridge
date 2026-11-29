@@ -4,7 +4,7 @@ Not copied into this repository. `scripts/fetch-husk.sh` checks out
 [Leviidev/Husk](https://github.com/Leviidev/Husk) at commit
 `4ac655293f970e706af65dea013799ee11dfcd9d` (sparse: `LICENSE`, `src/translation-layer/`,
 `src/translation-layer-next/`) into `build/husk`, and the probe app (`app/project.yml`) compiles those
-sources unmodified, with the build settings Husk's own app uses (ObjC ARC, gnu11, the same SDK
+sources unmodified except for the changes listed below, with the build settings Husk's own app uses (ObjC ARC, gnu11, the same SDK
 frameworks and libraries).
 
 License: GPL-2.0-or-later (Husk's `LICENSE`; every source file carries
@@ -20,3 +20,11 @@ UnityBridge's side of the integration is its own code:
   synthetic APK, and the call into Husk's Unity driver (`tl_unity_start`).
 
 Nothing from Husk's app (Swift UI, QEMU, ANGLE, the JIT helper) is used.
+
+## Changes (M8)
+
+`scripts/fetch-husk.sh` applies these after the checkout, each marked "UnityBridge:" in the source:
+
+- `husk-tl-egl.c`, `w_eglCreateContext`: with `TL_EGL_NO_ERROR` set, the context is requested with
+  `EGL_CONTEXT_OPENGL_NO_ERROR_KHR` (ANGLE skips per-call validation); if ANGLE refuses it, the original
+  request is made.

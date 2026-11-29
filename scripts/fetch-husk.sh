@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fetches Husk's Android runtime (its "translation layer": ELF loader, bionic, JNI, Unity driver)
 # at a pinned commit into build/husk. Husk is GPL-2.0-or-later, compatible with UnityBridge's
-# GPL-3.0-or-later; it is compiled into the probe app as it is, unmodified, and never committed
-# here (see third_party/husk/PROVENANCE.md). Only src/translation-layer{,-next} and the license.
+# GPL-3.0-or-later; it is compiled into the probe app with the small changes below (each marked
+# "UnityBridge:" in the source), and never committed here (see third_party/husk/PROVENANCE.md).
+# Only src/translation-layer{,-next} and the license.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,3 +22,35 @@ if [[ ! -d "$SRC/src/translation-layer-next" ]]; then
 fi
 [[ "$(git -C "$SRC" rev-parse HEAD)" == "$HUSK_REV" ]] || { echo "Husk checkout is not $HUSK_REV" >&2; exit 1; }
 echo "Husk $HUSK_REV: $(ls "$SRC"/src/translation-layer*/*.[cm] | wc -l) sources"
+
+# UnityBridge's changes, applied once (each leaves a marker the next run finds):
+#  - husk-tl-egl.c, eglCreateContext: with TL_EGL_NO_ERROR set, the context is asked for with
+#    EGL_CONTEXT_OPENGL_NO_ERROR_KHR, so ANGLE skips its per-call validation (M8: Snapshot!'s GL worker
+#    spends a third of its time in ANGLE). If ANGLE refuses such a context, the original request is made.
+python3 - "$SRC/src/translation-layer-next/husk-tl-egl.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+if "UnityBridge: TL_EGL_NO_ERROR" not in s:
+    old = "    EGLContext ctx = a_eglCreateContext(d, cfg_real(c), share, at);\n"
+    new = (
+        "    /* UnityBridge: TL_EGL_NO_ERROR asks for a context without GL error checking (EGL_KHR_create_context_no_error);\n"
+        "     * ANGLE then skips its per-call validation. Refused, the request is made as it was. */\n"
+        "    EGLint noerr[44];\n"
+        "    const EGLint *asked = at;\n"
+        "    if (getenv(\"TL_EGL_NO_ERROR\")) {\n"
+        "        int n = 0;\n"
+        "        for (; at && at[n] != EGL_NONE && n < 40; n += 2) { noerr[n] = at[n]; noerr[n + 1] = at[n + 1]; }\n"
+        "        noerr[n] = 0x31B3; noerr[n + 1] = 1; noerr[n + 2] = EGL_NONE;\n"
+        "        at = noerr;\n"
+        "    }\n"
+        "    EGLContext ctx = a_eglCreateContext(d, cfg_real(c), share, at);\n"
+        "    if (!ctx && at != asked) { tl_log_line(\"egl: no-error context refused; an ordinary one\"); at = asked; ctx = a_eglCreateContext(d, cfg_real(c), share, at); }\n"
+        "    else if (at != asked) tl_log_line(\"egl: context %p without GL error checking (TL_EGL_NO_ERROR)\", ctx);\n"
+    )
+    if s.count(old) != 1:
+        sys.exit("husk-tl-egl.c: eglCreateContext call not found once; Husk changed")
+    s = s.replace(old, new)
+    open(p, "w").write(s)
+    print("Husk patched: TL_EGL_NO_ERROR")
+PY

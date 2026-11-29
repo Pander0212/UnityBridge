@@ -1851,3 +1851,16 @@ that its host checks are done).
     then set, and Unity paces with eglSwapInterval. Patched through the same checked helper as the UV flag.
   - Profiler: waits are also followed past `bionic_*` and unnamed app frames, to the libunity offset.
 - **IPA run 113** (dad5578: Swappy off) built.
+- **Run 113 on the device (2026-11-29): Swappy off -> about 24 FPS by the log** (926 -> 1291 frames in
+  15 s); the user sees 12-18, mostly 18, in the game.
+  - Now the GL worker is the bottleneck: CPU 82-86 %. Of its samples, ANGLE 33-36 %, libunity (GLES
+    device) 23 %, the Metal driver 6 %, objc 6 %. UnityMain is at 45-70 % CPU and waits on the worker
+    30-44 % of its samples (libunity+0x12d3730). The game's x86 code takes 8-17 %, the bridge
+    (CallWin64, XMM state) 4-6 %.
+  - Changes (the logging stays until last, as the user asked):
+    - **Contexts without error checking**: Husk is patched in `scripts/fetch-husk.sh` (idempotent, marked
+      "UnityBridge:", listed in third_party/husk/PROVENANCE.md). With `TL_EGL_NO_ERROR` set, the engine's
+      eglCreateContext asks for EGL_CONTEXT_OPENGL_NO_ERROR_KHR, so ANGLE skips its per-call validation.
+      If ANGLE refuses, an ordinary context is made. The app sets it.
+    - **4 cores** for the engine instead of 2 (`UB_NCPU`; the address-space reason is gone with the
+      granted extended-virtual-addressing entitlement): more job workers beside UnityMain.

@@ -890,7 +890,10 @@ static int ub_pthread_create(void *thread, const void *attr, void *(*fn)(void *)
 // regions, below), which the address space of an app without the extended-virtual-addressing
 // entitlement cannot hold (M3f). Husk reports TL_NCPU cores in sysconf and /proc and /sys; its
 // sched_getaffinity, where Unity reads its big.LITTLE mask, does not, hence this one.
-#define UB_NCPU "2"
+// M8: 4 since run 114. The app has the extended-virtual-addressing entitlement granted now (over 400 GB
+// of address space in the logs), so the regions fit, and Unity gets job workers for animation,
+// culling and skinning beside UnityMain (run 113: one job worker, UnityMain at 45-70 %).
+#define UB_NCPU "4"
 static int ub_sched_getaffinity(int pid, size_t size, void *mask)
 {
     (void)pid;
@@ -1765,7 +1768,10 @@ int ub_unity_engine_run(const char *unity_dir, const char *game_data, const char
     // M3f: who holds the address space. Every guest mmap/munmap; one of 64 MiB or more also names
     // the library function that asked. (TL_EGL_TRACE showed EGL working; off again, it is noisy.)
     setenv("TL_MM_TRACE", "1", 1);
-    setenv("TL_NCPU", UB_NCPU, 0);  // fewer job workers: see ub_sched_getaffinity
+    setenv("TL_NCPU", UB_NCPU, 0);  // job workers: see ub_sched_getaffinity
+    // M8: a GL context without error checking (Husk patched in scripts/fetch-husk.sh): ANGLE skips its
+    // per-call validation on the GL worker (run 113: busy 82-86 %, a third of it in ANGLE).
+    setenv("TL_EGL_NO_ERROR", "1", 0);
     tl_jni_register_hle(g_dialog_hle);  // before Husk's own tables: these win
     ub_unity_thread_enter();
     if (!interpose()) { ub_unity_thread_leave(); return 1; }

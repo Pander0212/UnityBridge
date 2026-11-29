@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Unity serialized files: see unity_file.h. Layout as UnityPy's SerializedFile reads it (format 22).
+// Unity serialized files: see unity_file.h. Layout as UnityPy's SerializedFile reads it (formats 19-22).
 #include "engine/unity_file.h"
 
 #include <algorithm>
@@ -63,20 +63,25 @@ std::optional<File> Parse(const uint8_t* data, size_t size, std::string* error) 
     if (error) *error = why;
     return std::nullopt;
   };
-  if (size < kHeaderSize) return fail("too short for a serialized file");
+  if (size < 20) return fail("too short for a serialized file");
   File f;
   f.version = static_cast<uint32_t>(BigEndian(data + 8, 4));
-  if (f.version != 22) return fail("serialized file format " + std::to_string(f.version) + ", not 22");
+  if (f.version < 19 || f.version > 22)
+    return fail("serialized file format " + std::to_string(f.version) + ", not 19-22");
   if (data[16] != 0) return fail("big-endian serialized file");
-  const uint64_t metadataSize = BigEndian(data + 20, 4);
-  const uint64_t fileSize = BigEndian(data + 24, 8);
-  f.dataOffset = BigEndian(data + 32, 8);
-  if (fileSize != size || kHeaderSize + metadataSize > f.dataOffset || f.dataOffset > size)
+  // Format 22 (2022.1+): a 48-byte header with 64-bit sizes. Formats 19-21 (2019.1-2021.x, M10): 20 bytes,
+  // metadata size, file size, version, data offset (32-bit, big-endian), then the endianness byte.
+  const size_t headerSize = f.version >= 22 ? kHeaderSize : 20;
+  if (size < headerSize) return fail("too short for a serialized file");
+  const uint64_t metadataSize = f.version >= 22 ? BigEndian(data + 20, 4) : BigEndian(data, 4);
+  const uint64_t fileSize = f.version >= 22 ? BigEndian(data + 24, 8) : BigEndian(data + 4, 4);
+  f.dataOffset = f.version >= 22 ? BigEndian(data + 32, 8) : BigEndian(data + 12, 4);
+  if (fileSize != size || headerSize + metadataSize > f.dataOffset || f.dataOffset > size)
     return fail("header sizes do not match the file");
-  f.header.assign(data, data + kHeaderSize);
+  f.header.assign(data, data + headerSize);
 
-  const size_t metaEnd = kHeaderSize + size_t(metadataSize);
-  Reader r(data, metaEnd, kHeaderSize);
+  const size_t metaEnd = headerSize + size_t(metadataSize);
+  Reader r(data, metaEnd, headerSize);
   f.unityVersion = r.CString();
   f.platform = r.Get<int32_t>();
   // Player files carry no type trees; the files inside asset bundles do (M8). Both are read here: a
@@ -98,20 +103,22 @@ std::optional<File> Parse(const uint8_t* data, size_t size, std::string* error) 
       const auto strings = r.Get<int32_t>();
       if (!r.ok || nodes < 0 || strings < 0) return fail("bad type tree");
       r.Skip(size_t(nodes) * 32 + size_t(strings));
-      const auto deps = r.Get<int32_t>();
-      if (!r.ok || deps < 0) return fail("bad type dependencies");
-      r.Skip(size_t(deps) * 4);
+      if (f.version >= 21) {
+        const auto deps = r.Get<int32_t>();
+        if (!r.ok || deps < 0) return fail("bad type dependencies");
+        r.Skip(size_t(deps) * 4);
+      }
     }
     f.typeClassIds.push_back(classId);
   }
   const auto objectCount = r.Get<int32_t>();
   if (!r.ok || objectCount < 0) return fail("bad type table");
-  f.metaHead.assign(data + kHeaderSize, data + r.pos);
+  f.metaHead.assign(data + headerSize, data + r.pos);
   for (int32_t i = 0; i < objectCount && r.ok; ++i) {
     r.Align();
     Object o;
     o.pathId = r.Get<int64_t>();
-    o.byteStart = r.Get<uint64_t>();
+    o.byteStart = f.version >= 22 ? r.Get<uint64_t>() : r.Get<uint32_t>();
     o.byteSize = r.Get<uint32_t>();
     o.typeIndex = r.Get<int32_t>();
     if (o.typeIndex < 0 || size_t(o.typeIndex) >= f.typeClassIds.size()) return fail("object with a bad type");
@@ -172,14 +179,16 @@ std::vector<uint8_t> Rebuild(const File& file, const uint8_t* data, size_t size,
       out.insert(out.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
     };
     put(&o.pathId, 8);
-    put(&newStart[i], 8);
+    if (file.version >= 22) put(&newStart[i], 8);
+    else { const auto start32 = static_cast<uint32_t>(newStart[i]); put(&start32, 4); }
     put(&byteSize, 4);
     put(&o.typeIndex, 4);
   }
   out.insert(out.end(), file.metaTail.begin(), file.metaTail.end());
   out.resize(file.dataOffset, 0);  // same metadata size: the data starts where it did
   out.insert(out.end(), body.begin(), body.end());
-  PutBigEndian(out.data() + 24, out.size(), 8);
+  if (file.version >= 22) PutBigEndian(out.data() + 24, out.size(), 8);
+  else PutBigEndian(out.data() + 4, out.size(), 4);
   return out;
 }
 

@@ -2223,3 +2223,19 @@ that its host checks are done).
       makes further icalls normally;
     - an unknown icall is counted as absent;
     - `resolve_icall`.
+- **M10e (2026-11-29): Unity 2019.2 data, first step.**
+  - `engine/unity_file`: serialized formats **19-22** (was 22 only).
+    - Formats 19-21 have a 20-byte header (metadata size, file size, version, data offset, all 32-bit
+      big-endian) and 32-bit object offsets; format 20 has no type dependencies.
+    - Rebuild writes each format back as it came.
+  - Type trees for **2019.2** (Shader, Texture2D, BuildSettings) from UnityPy's database, chosen for
+    "2019.2.*" by `TypeTree::TreesFor`.
+  - Town of Temptation through `ub-shader-convert`: every file parses, and BuildSettings' graphics APIs are
+    rewritten to [OpenGLES3]. Shaders still fail ("D3D11 blob unreadable"), because 2019's shader data
+    differs:
+    - one blob offset per platform (no segments) and 8-byte record-table entries (12 from 2019.3);
+    - D3D11 subprogram records of version 201806140 (global and local keyword lists, then the code);
+    - the parameters (vectors, matrices, textures, cbuffers, bindings) live in the shader's tree
+      (`SerializedSubProgram`), not in a parameter record in the blob as from 2021.2.
+  - Next: read and write 2019's shader format: GLES3 records of version 201806140, and
+    SerializedSubProgram entries with the parameters from HLSLcc's reflection.

@@ -248,6 +248,19 @@ const Trees* TreesFor(const std::string& unityVersion) {
   static std::unique_ptr<Node> s22, t22, b22;
   static const Trees v2022_3 {"2022.3", Table(shader22, std::size(shader22), s22),
                               Table(texture22, std::size(texture22), t22), Table(build22, std::size(build22), b22)};
+  static const Row shader19[] = {
+#include "engine/typetree_shader_2019_2.inc"
+  };
+  static const Row texture19[] = {
+#include "engine/typetree_texture2d_2019_2.inc"
+  };
+  static const Row build19[] = {
+#include "engine/typetree_buildsettings_2019_2.inc"
+  };
+  static std::unique_ptr<Node> s19, t19, b19;
+  static const Trees v2019_2 {"2019.2", Table(shader19, std::size(shader19), s19), Table(texture19, std::size(texture19), t19),
+                              Table(build19, std::size(build19), b19)};
+  if (unityVersion.rfind("2019.2.", 0) == 0) return &v2019_2;  // M10: Town of Temptation (2019.2.15f1, Mono)
   if (unityVersion.rfind("2021.3.", 0) == 0) return &v2021_3;
   if (unityVersion.rfind("2022.3.", 0) == 0) return &v2022_3;  // M8: Snapshot! (2022.3.62f3)
   if (unityVersion.rfind("6000.3.", 0) == 0) return &v6000_3;

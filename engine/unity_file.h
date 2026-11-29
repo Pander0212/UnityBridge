@@ -29,14 +29,14 @@ struct File {
   std::vector<Object> objects;  // in table order
 
   // Kept as they are for Rebuild.
-  std::vector<uint8_t> header;    // the 48 header bytes
+  std::vector<uint8_t> header;    // the header bytes: 48 (format 22) or 20 (formats 19-21)
   std::vector<uint8_t> metaHead;  // metadata up to and including the object count
   std::vector<uint8_t> metaTail;  // metadata after the object table
   uint64_t dataOffset = 0;
 };
 
-// Parses `data` (a whole serialized file). Nullopt and `error` if it is not a format 22 file (with or
-// without type trees: player files have none, bundles' files have them).
+// Parses `data` (a whole serialized file). Nullopt and `error` if it is not a format 19-22 file (Unity
+// 2019.1 to 6000; with or without type trees: player files have none, bundles' files have them).
 std::optional<File> Parse(const uint8_t* data, size_t size, std::string* error);
 
 // One object's new data, by its index in File::objects.

@@ -1891,3 +1891,4 @@ that its host checks are done).
     opaque object once more), cuts pixel lights to 1 (each further one draws what it lights again), and
     turns off realtime reflection probes (up to six renders of the scene). Each is logged with its old value.
     MSAA 2x stays: it costs GPU, which is not the limit, and looks better.
+- **IPA run 117** (17c2b1d: soft particles, pixel lights, reflection probes) built.

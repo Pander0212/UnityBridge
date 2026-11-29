@@ -1966,3 +1966,4 @@ that its host checks are done).
   AGX, objc, operator new), while tag 2 grew to 894 MiB. Either many small blocks under 512 bytes, or memory
   malloc keeps after frees (iOS 26's allocator). Next: samples of any size, and each malloc zone's own
   statistics (size in use, blocks, size allocated from the system) in the report.
+- **IPA run 125** (7d2a4c9: all sizes sampled, zone statistics) built.

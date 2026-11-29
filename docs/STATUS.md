@@ -2288,3 +2288,4 @@ that its host checks are done).
     - the other 2022.3 patches (Swappy, video path) check their bytes and leave 2019.2 alone.
   - **Unity 2019.2.15f1 player for the user:** classes.dex, libmain.so, libunity.so and unity default
     resources from Unity's download (il2cpp arm64). It stays local, never in the repository.
+- **IPA run 137** (87da643: Mono mode on the device; run 136 failed on a syntax slip in the loader) built.

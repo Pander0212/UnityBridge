@@ -1987,3 +1987,22 @@ that its host checks are done).
     AndroidJavaProxy). Next: six frames per site (keyed by the nearest two), to see which Java or C# code
     drives these allocations before changing Husk's object lifetime.
 - **IPA run 127** (610b65e: six-frame leak finder) built.
+- **Run 127 (2026-11-29): the source of the leak.** Every leaking site comes from the game's C# through
+  `IcallBridge::Marshal` into libunity's JNI wrappers:
+  - NewObject(String, <init>([B)) at libunity+0x16a0784;
+  - NewByteArray at +0x9d215c;
+  - CallStaticObjectMethod(android.net.Uri.encode) at +0x16855e8;
+  - NewStringUTF at +0x16a0884;
+  - each ~1,400 a second, i.e. ~24 a frame.
+  - That is Unity's Android **PlayerPrefs**: keys URI-encoded, values through byte arrays and
+    new String(byte[]). Husk's SharedPreferences are stand-ins anyway (get returns the default, put keeps
+    nothing), so the game's PlayerPrefs never persisted either.
+  - Fix: **PlayerPrefs kept natively** (`engine/player_prefs.{h,cpp}`). When the engine registers the ten
+    PlayerPrefs icalls (GetInt/GetFloat/GetString, TrySetInt/TrySetFloat/TrySetSetString, HasKey,
+    DeleteKey, DeleteAll, Save), Il2cppIntercept registers native functions instead.
+    - Values are read from the Il2CppString (length at +16, UTF-16 at +20); strings come back through
+      il2cpp_string_new_utf16 (bridge).
+    - The values are held in a map and written to `<app data>/playerprefs.txt` (escaped, UTF-8) at most every
+      2 s after a change and on Save.
+    - No JNI per frame, so no leak, and PlayerPrefs persist for the first time. Host test in
+      il2cpp-intercept-test.

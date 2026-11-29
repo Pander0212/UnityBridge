@@ -6,6 +6,7 @@
 // declared as full 64-bit words and masked: an MSVC-compiled callee leaves the upper bits of a
 // narrow result undefined.
 #include "engine/il2cpp_intercept.h"
+#include "engine/player_prefs.h"
 #include "win32/hle.h"
 
 #include <atomic>
@@ -376,6 +377,13 @@ uintptr_t WrapCallback(P fn, unsigned args) {
 
 // Registers one InternalCall with the real il2cpp. Caller holds g_mutex.
 void RegisterLocked(const std::string& name, P fn) {
+  // M8: PlayerPrefs kept natively (engine/player_prefs.h): the engine's Android implementation leaks Java
+  // objects under Husk on every call.
+  if (void* own = PlayerPrefs::Replacement(name)) {
+    fn = reinterpret_cast<P>(own);
+    static int said = 0;
+    if (said++ == 0) std::fprintf(stderr, "UB_IL2CPP_ICALL PlayerPrefs icalls answered natively (no JNI)\n");
+  }
   std::string error;
   bool absent = false;
   const auto sig = DeriveLocked(name, &error, &absent);

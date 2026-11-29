@@ -1445,9 +1445,17 @@ unsigned long ub_unity_frames_rendered(void) { return (unsigned long)tl_unity_fr
 // `frames` (M3f): with ANGLE, draw off-screen and keep frames 1-3 and the latest one (every 60th
 // frame) as BMP files in that folder (Husk's frame capture). NULL: no graphics (M3d/M3e). With the
 // app's layer set (ub_unity_set_surface), ANGLE presents into it instead.
+void ub_player_prefs_set_file(const char *path);
+
 static bool start(const char *apk, const char *app_data, const char *frames)
 {
     mkdir(app_data, 0755);
+    // M8: PlayerPrefs kept natively (engine/player_prefs.h), in the app's data folder.
+    {
+        char prefs[1100];
+        snprintf(prefs, sizeof(prefs), "%s/playerprefs.txt", app_data);
+        ub_player_prefs_set_file(prefs);
+    }
     tl_unity_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.apk_path = apk;

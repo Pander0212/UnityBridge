@@ -9,6 +9,8 @@
 // (memory, log, heap walk) and the signature derivation on its own.
 #include "engine/icall_bridge.h"
 #include "engine/il2cpp_intercept.h"
+#include "engine/player_prefs.h"
+#include <unistd.h>
 #include "win32/hle.h"
 
 #include <cstdint>
@@ -389,6 +391,51 @@ int main() {
   Check(live == &userData && g_liveness[0] != 0 && g_liveness[0] != reinterpret_cast<uintptr_t>(&NHeap) &&
             g_liveness[1] != 0 && g_liveness[1] != reinterpret_cast<uintptr_t>(&NMalloc),
         "liveness: both callbacks wrapped, arguments and result passed through");
+
+  // M8: PlayerPrefs answered natively, kept in a file (engine/player_prefs.h).
+  {
+    namespace PP = UnityBridge::PlayerPrefs;
+    // An Il2CppString as the engine passes one: header (16 bytes), int32 length, UTF-16.
+    auto managed = [](const char16_t* text, std::vector<uint8_t>& buf) {
+      const size_t n = std::char_traits<char16_t>::length(text);
+      buf.assign(20 + 2 * n, 0);
+      const int32_t len = static_cast<int32_t>(n);
+      std::memcpy(buf.data() + 16, &len, 4);
+      std::memcpy(buf.data() + 20, text, 2 * n);
+      return static_cast<void*>(buf.data());
+    };
+    char path[] = "/tmp/ub_prefs_test_XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd >= 0) close(fd);
+    PP::SetFile(path);
+    std::vector<uint8_t> k1, k2;
+    auto setInt = reinterpret_cast<bool (*)(void*, int32_t)>(PP::Replacement("UnityEngine.PlayerPrefs::TrySetInt"));
+    auto getInt = reinterpret_cast<int32_t (*)(void*, int32_t)>(PP::Replacement("UnityEngine.PlayerPrefs::GetInt"));
+    auto setFloat = reinterpret_cast<bool (*)(void*, float)>(PP::Replacement("UnityEngine.PlayerPrefs::TrySetFloat"));
+    auto getFloat = reinterpret_cast<float (*)(void*, float)>(PP::Replacement("UnityEngine.PlayerPrefs::GetFloat"));
+    auto hasKey = reinterpret_cast<bool (*)(void*)>(PP::Replacement("UnityEngine.PlayerPrefs::HasKey"));
+    auto save = reinterpret_cast<void (*)()>(PP::Replacement("UnityEngine.PlayerPrefs::Save"));
+    Check(setInt && getInt && setFloat && getFloat && hasKey && save && !PP::Replacement("UnityEngine.Screen::get_width"),
+          "player prefs: the icalls have replacements, others none");
+    if (setInt && getInt && setFloat && getFloat && hasKey && save) {
+      void* key = managed(u"Volume\tM\u00fcsik", k1);
+      Check(getInt(key, 7) == 7 && !hasKey(key), "player prefs: a missing key gives the default");
+      setInt(key, 42);
+      Check(getInt(key, 7) == 42 && hasKey(key), "player prefs: an int set is read back");
+      Check(getFloat(key, 1.5f) == 1.5f, "player prefs: an int key read as float gives the float default");
+      void* fkey = managed(u"Speed", k2);
+      setFloat(fkey, 0.25f);
+      save();
+      FILE* f = std::fopen(path, "rb");
+      char text[256] = "";
+      const size_t got = f ? std::fread(text, 1, sizeof(text) - 1, f) : 0;
+      if (f) std::fclose(f);
+      text[got] = 0;
+      Check(std::strstr(text, "I\tVolume\\tM\xc3\xbcsik\t42\n") && std::strstr(text, "F\tSpeed\t0.25\n"),
+            "player prefs: Save writes the values, keys escaped and in UTF-8");
+    }
+    std::remove(path);
+  }
 
   if (g_failures) std::printf("RESULT: %d checks failed\n", g_failures);
   else std::printf("RESULT: all checks passed\n");

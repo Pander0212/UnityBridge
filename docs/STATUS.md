@@ -2007,3 +2007,14 @@ that its host checks are done).
     - No JNI per frame, so no leak, and PlayerPrefs persist for the first time. Host test in
       il2cpp-intercept-test.
 - **IPA run 128** (4d72fb1: native PlayerPrefs) built.
+- **Run 128 on the device (2026-11-29): native PlayerPrefs work, and the leak is gone.**
+  - `PlayerPrefs icalls answered natively (no JNI)` is logged at startup. No `UB_PREFS ... read` line yet,
+    because this was the first run with the file.
+  - Small malloc blocks (tag 2): 77 -> 82 -> 87 MiB over three dumps ~2.4 minutes apart, about 2 MiB/min.
+    Run 127 grew about 50 MiB/min. DefaultMallocZone: 119 MiB in use (326 k blocks), against 597 MiB
+    (9.5 M blocks) by this point in run 125.
+  - Footprint 2.32 -> 2.36 -> 2.46 GB. Graphics memory (tag 100) is still settling: 981 -> 997 -> 1049 MiB.
+    In run 120 it levelled off at ~1.77 GB.
+  - Only two quarter-second drops were logged in ~14,400 frames, so frame pacing is mostly steady.
+  - The log ends at ~14,400 frames (a few minutes of play) with no crash report. That is too short to show
+    the app now lives past the old ~20-minute limit. Next: a long session (20+ minutes) on the same IPA.

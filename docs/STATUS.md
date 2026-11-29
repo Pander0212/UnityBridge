@@ -1850,3 +1850,4 @@ that its host checks are done).
     (past "Swappy is disabled when not running under Activity") becomes a nop. The flag at +0x187f274 is
     then set, and Unity paces with eglSwapInterval. Patched through the same checked helper as the UV flag.
   - Profiler: waits are also followed past `bionic_*` and unnamed app frames, to the libunity offset.
+- **IPA run 113** (dad5578: Swappy off) built.

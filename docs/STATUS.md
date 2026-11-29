@@ -1882,3 +1882,12 @@ that its host checks are done).
   bridge, with no fault report. The quality hook ran on UnityMain's first il2cpp call, long before Unity
   had its quality settings. Fix: the hook does nothing until 300 frames have been drawn.
 - **IPA run 116** (1b7f622: quality hook after 300 frames) built.
+- **Run 116 on the device (2026-11-29): 26-30 FPS steady, at times 36, drops to about 20.** By the log
+  about 34 FPS (3594 -> 4103 frames in 15 s); before shadows went off, 22.
+  - Quality as the game has it: level 2, shadows 2 (all) -> off, antiAliasing 2.
+  - The GL worker is still the limit (78-93 % CPU; ANGLE 30-35 %, libunity 21-24 %). UnityMain waits for it
+    29-42 % of its samples. Logging is small (~1,100 lines over minutes), not a cost.
+  - Next: the hook also turns off soft particles (they make the camera render a depth texture, every
+    opaque object once more), cuts pixel lights to 1 (each further one draws what it lights again), and
+    turns off realtime reflection probes (up to six renders of the scene). Each is logged with its old value.
+    MSAA 2x stays: it costs GPU, which is not the limit, and looks better.

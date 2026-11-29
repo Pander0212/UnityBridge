@@ -358,6 +358,22 @@ static void quality_hook(void)
         set_shadows(0);
         line("quality: shadows %d -> off (QualitySettings.shadows = Disable; they cost a draw per caster and cascade)", shadows);
     }
+    // Run 116: ~34 FPS, the GL worker still at 78-93 %. More settings that cost whole extra passes:
+    // soft particles make the camera render a depth texture (every opaque object once more), each pixel
+    // light beyond the first draws every object it lights again (forward add pass), and realtime
+    // reflection probes render the scene up to six times.
+    int (*get_pixel)(void) = (int (*)(void))unity_icall(933, 0x56d0d0);
+    void (*set_pixel)(int) = (void (*)(int))unity_icall(934, 0x56d0f4);
+    bool (*get_soft)(void) = (bool (*)(void))unity_icall(967, 0x56d4f4);
+    void (*set_soft)(bool) = (void (*)(bool))unity_icall(968, 0x56d518);
+    bool (*get_probes)(void) = (bool (*)(void))unity_icall(986, 0x56d8e0);
+    void (*set_probes)(bool) = (void (*)(bool))unity_icall(987, 0x56d904);
+    if (get_soft && set_soft && get_soft()) { set_soft(false); line("quality: soft particles -> off (no camera depth pass for them)"); }
+    if (get_pixel && set_pixel) {
+        const int pixel = get_pixel();
+        if (pixel > 1) { set_pixel(1); line("quality: pixel lights %d -> 1 (fewer forward-add passes)", pixel); }
+    }
+    if (get_probes && set_probes && get_probes()) { set_probes(false); line("quality: realtime reflection probes -> off"); }
 }
 
 void ub_il2cpp_set_main_hook(void (*hook)(void));

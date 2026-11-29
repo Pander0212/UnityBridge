@@ -2006,3 +2006,4 @@ that its host checks are done).
       2 s after a change and on Save.
     - No JNI per frame, so no leak, and PlayerPrefs persist for the first time. Host test in
       il2cpp-intercept-test.
+- **IPA run 128** (4d72fb1: native PlayerPrefs) built.

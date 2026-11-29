@@ -2164,3 +2164,19 @@ that its host checks are done).
     - The il2cpp-over-Mono layer for libunity's 202 `il2cpp_*` functions.
 - **IPA run 131** (8d52b63: TLS slots in the TEB, Win32 additions for Mono) built. Snapshot! should behave as in run 130; to be confirmed on the device.
 - **Run 131 on the device (2026-11-29): Snapshot! still runs** (the user), with TLS slots in the TEB.
+- **M10b research: how libunity 2019.2 (il2cpp arm64) uses il2cpp** (its symbol file):
+  - Unity's scripting layer (`scripting_*`, ~130 functions) calls nearly everything through the
+    `il2cpp_*` function pointers: object class, unbox, string chars/length, class flags, instance size,
+    method invoke. That is what makes an il2cpp-over-Mono layer feasible.
+  - Inlined layout so far: `scripting_array_element_ptr` = array + 0x20 + index * size. Mono's array
+    (vtable, sync, bounds, max_length, data) puts its data at 0x20 too. Mono's strings (length at +16,
+    UTF-16 at +20) and reflection types (header + type pointer) also match il2cpp's.
+  - **The one layout difference:** an object's first word is a MonoVTable*, not a class pointer. The
+    plan is for the layer to hand out **vtables as class handles**. `obj->klass` read inline then equals
+    the handle, the layer gets the MonoClass from `vtable->klass`, and gets back with
+    `mono_class_vtable`. Any direct read of Il2CppClass fields would still break; to be found by testing.
+  - **Icalls:** Mono calls them with the Win64 convention under FEX, so they need guest-callable thunks
+    into libunity's arm64 functions (as `engine/icall_bridge` does for GameAssembly). The managed method's
+    signature, from Mono, gives the argument kinds.
+  - **Calls into managed code:** `il2cpp_runtime_invoke(method, obj, void** args, exc)` maps onto
+    `mono_runtime_invoke` with the same argument convention.

@@ -1928,3 +1928,4 @@ that its host checks are done).
       compressed pages (what counts against the limit) beside the mapped size, sorted by that.
     - The game renders at 85 % of the view's pixels (`GameLayerView.renderScale`; Core Animation scales the
       drawable up; touches use the same scale): about 28 % fewer pixels for the GPU.
+- **IPA run 120** (72ffe7b: memory by tag every 2 min, 85 % render scale) built.

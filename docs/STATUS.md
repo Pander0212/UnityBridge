@@ -2163,3 +2163,4 @@ that its host checks are done).
       writes or patches later.
     - The il2cpp-over-Mono layer for libunity's 202 `il2cpp_*` functions.
 - **IPA run 131** (8d52b63: TLS slots in the TEB, Win32 additions for Mono) built. Snapshot! should behave as in run 130; to be confirmed on the device.
+- **Run 131 on the device (2026-11-29): Snapshot! still runs** (the user), with TLS slots in the TEB.

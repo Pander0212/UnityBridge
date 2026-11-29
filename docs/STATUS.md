@@ -1865,3 +1865,15 @@ that its host checks are done).
     - **4 cores** for the engine instead of 2 (`UB_NCPU`; the address-space reason is gone with the
       granted extended-virtual-addressing entitlement): more job workers beside UnityMain.
 - **IPA run 114** (937fecc: no-error context, 4 cores) built.
+- **Run 114 on the device (2026-11-29): 14-16 FPS on average in the game, up to 18, rarely 8; mini games
+  bad.** The user wants a steady 30.
+  - 4 cores took (`Cores = 4`, three job workers). The no-error context took for the engine's contexts
+    (two early ones were refused and fell back), but ANGLE still takes 34 % of the GL worker.
+  - The GL worker is at 86-95 % CPU, about 22 FPS by the log. It is the bottleneck.
+  - Change: **shadows off**. In a directional light's shadow map every caster is drawn again per cascade,
+    and on this device the shadows were drawn wrong anyway. The il2cpp bridge now runs a hook on UnityMain
+    every 2 s, from inside its il2cpp calls (`ub_il2cpp_set_main_hook`). The hook calls Unity's own icalls
+    QualitySettings.get/set_shadows, whose native functions are taken from libunity's icall table
+    (names +0x1777018, functions +0x177db50; indices 935/936, used only if the entry points where this
+    build has the function). It logs quality level, shadows and antiAliasing once, and turns shadows off
+    whenever the game turns them back on.

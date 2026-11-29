@@ -7,6 +7,8 @@
 #include "engine/il2cpp_bridge.h"
 
 #include <array>
+#include <chrono>
+#include <pthread.h>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -77,8 +79,33 @@ Slot g_slots[kMaxFunctions];
 size_t g_used = 0;
 std::vector<OverrideEntry> g_overrides;
 
+// M8: a function the engine's main thread runs every couple of seconds, from inside its il2cpp calls
+// (there it is on UnityMain, between engine work; Unity's main-thread-only APIs can be called).
+std::atomic<void (*)(void)> g_mainHook {nullptr};
+
+void MaybeRunMainHook() {
+  void (*hook)(void) = g_mainHook.load(std::memory_order_relaxed);
+  if (hook == nullptr) return;
+  thread_local int isMain = -1;  // -1 unknown, 0 no, 1 UnityMain
+  thread_local bool inHook = false;
+  thread_local std::chrono::steady_clock::time_point next {};
+  if (isMain < 0) {
+    char name[64] = "";
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    isMain = std::string_view(name) == "UnityMain" ? 1 : 0;
+  }
+  if (!isMain || inHook) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next) return;
+  next = now + std::chrono::seconds(2);
+  inHook = true;
+  hook();
+  inHook = false;
+}
+
 // A slot is complete before its thunk is handed out (under g_mutex), and never changes afterwards.
 Word Forward(size_t index, const Word (&args)[8]) {
+  MaybeRunMainHook();
   const Slot& slot = g_slots[index];
   if (slot.blocked || g_caller == nullptr) {
     std::fprintf(stderr, "UB_IL2CPP_BRIDGE %s: %s, returning 0\n", slot.name.c_str(),
@@ -181,3 +208,7 @@ void* Forwarder(std::string_view name) {
 }
 
 } // namespace UnityBridge::Il2cppBridge
+
+extern "C" void ub_il2cpp_set_main_hook(void (*hook)(void)) {
+  UnityBridge::Il2cppBridge::g_mainHook.store(hook);
+}

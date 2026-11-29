@@ -321,8 +321,48 @@ static bool patch_unity_insn(tl_lib *unity, uint32_t offset, uint32_t want, uint
 // flag at +0x187f274 is set. Unity then paces with eglSwapInterval.
 #define UB_UNITY_SWAPPY_CHECK 0x9cfd0cu
 
+// ---- performance settings on the engine's main thread (M8) -----------------------------------------
+// Run 114: the GL worker is the bottleneck (86-95 % CPU, ~22 FPS). Shadows draw every caster again for
+// each cascade, and on this device they were drawn wrong anyway (user, run 111). So shadows are off.
+// Unity's main-thread-only setters are its icalls; their native functions come from libunity's icall
+// table (names at +0x1777018, functions at +0x177db50, relocated by Husk's loader). Each is used only
+// when the table entry points where this libunity build has it. The bridge runs the hook on UnityMain
+// every 2 s (from inside an il2cpp call), so a setting the game puts back is turned off again.
+#define UB_ICALL_FUNCS 0x177db50u
+static tl_lib *g_unity_lib;
+static void *unity_icall(unsigned index, uint32_t expect)
+{
+    if (!g_unity_lib) return NULL;
+    uint8_t *base = (uint8_t *)tl_ld_lib_base(g_unity_lib);
+    void *fn = *(void **)(base + UB_ICALL_FUNCS + 8u * index);
+    return fn == (void *)(base + expect) ? fn : NULL;
+}
+
+static void quality_hook(void)
+{
+    static int said;
+    int (*get_shadows)(void) = (int (*)(void))unity_icall(935, 0x56d10c);
+    void (*set_shadows)(int) = (void (*)(int))unity_icall(936, 0x56d130);
+    int (*get_aa)(void) = (int (*)(void))unity_icall(975, 0x56d5f0);
+    int (*get_level)(void) = (int (*)(void))unity_icall(1034, 0x56dfec);
+    if (!said++)
+        line("quality (UnityMain): level %d, shadows %d, antiAliasing %d%s", get_level ? get_level() : -1,
+             get_shadows ? get_shadows() : -1, get_aa ? get_aa() : -1,
+             get_shadows && set_shadows ? "" : "; setters not found in this libunity: nothing changed");
+    if (!get_shadows || !set_shadows) return;
+    const int shadows = get_shadows();
+    if (shadows != 0) {
+        set_shadows(0);
+        line("quality: shadows %d -> off (QualitySettings.shadows = Disable; they cost a draw per caster and cascade)", shadows);
+    }
+}
+
+void ub_il2cpp_set_main_hook(void (*hook)(void));
+
 static void patch_uv_starts_at_top(tl_lib *unity)
 {
+    g_unity_lib = unity;
+    ub_il2cpp_set_main_hook(quality_hook);
     g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE, 0x52800029u /* mov w9, #1 */,
                                          0x52800009u /* mov w9, #0 */, "D3D conventions");
     line("D3D conventions: %s (GraphicsCaps.usesOpenGLTextureCoords = 0, render targets drawn upper-left)",

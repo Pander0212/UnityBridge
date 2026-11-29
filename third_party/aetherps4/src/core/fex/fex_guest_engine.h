@@ -147,6 +147,9 @@ struct Win64Call final {
   // their address is stored to *ReservedAt. The caller fills them later (the GC scans them).
   std::uint64_t ReserveBytes {};
   std::uint64_t* ReservedAt {};
+  // UnityBridge (M8): no XMM arguments and no XMM result wanted. The vector state is then neither
+  // rebuilt nor written around the call (the bridge's il2cpp calls: integers and pointers only).
+  bool IntegerOnly {};
 };
 
 class GuestEngine final {

@@ -320,6 +320,7 @@ uint64_t CallGuestNested(uintptr_t function, std::span<const uint64_t> arguments
   call.Rip = function;
   for (size_t i = 0; i < arguments.size() && i < 4; ++i) call.Gpr[i] = arguments[i];
   if (arguments.size() > 4) call.Stack = arguments.subspan(4);
+  call.IntegerOnly = true;  // integer arguments, rax result: no XMM state around the call
   HostEntryScope entry(call, kHostSlotNested);
   Win32::GuestEntering();
   auto run = g_engine->CallWin64(nullptr, call);
@@ -343,6 +344,7 @@ uint64_t BridgeCall(uintptr_t target, const uint64_t (&args)[8]) {
   call.Rip = target;
   for (int i = 0; i < 4; ++i) call.Gpr[i] = args[i];
   call.Stack = std::span<const uint64_t>(args + 4, 4);
+  call.IntegerOnly = true;  // il2cpp exports: integers and pointers in, rax out
   AetherPS4::Fex::GuestEngine::Thread* thread = nullptr;  // nested
   if (t_hleDepth == 0) {
     if (t_bridgeGuest == nullptr) {

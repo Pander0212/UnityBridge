@@ -370,6 +370,28 @@ std::shared_ptr<ThreadState> StateOf(uint64_t handle) {
 
 // Returns the previous suspend count. A thread created suspended that has not started yet is held
 // by its Thread's count; a running one by its ThreadState's.
+// M8: how long the world stands still. Boehm suspends every other thread for a collection and resumes
+// them after marking; a long stop is a visible hitch (run 118: three quarter-seconds without a frame,
+// every thread waiting). From the first suspension to the last resumption; pauses over 30 ms are logged.
+std::atomic<int> g_suspended {0};
+std::atomic<int64_t> g_stopStart {0};
+std::atomic<int> g_pausesLogged {0};
+
+int64_t NowMicros() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void NoteSuspended() {
+  if (g_suspended.fetch_add(1) == 0) g_stopStart.store(NowMicros());
+}
+
+void NoteResumed() {
+  if (g_suspended.fetch_sub(1) != 1) return;
+  const int64_t us = NowMicros() - g_stopStart.load();
+  if (us > 30000 && g_pausesLogged.fetch_add(1) < 40)
+    std::fprintf(stderr, "UB_WIN32 world stopped for %lld ms (a GC: every other thread suspended)\n", static_cast<long long>(us / 1000));
+}
+
 uint64_t ResumeThread(CallContext& c) {
   int32_t previous;
   std::shared_ptr<ThreadState> state;
@@ -393,6 +415,7 @@ uint64_t ResumeThread(CallContext& c) {
     previous = state->suspendCount.load();
     if (previous > 0) state->suspendCount.store(previous - 1);
   }
+  if (previous == 1) NoteResumed();
   state->resumed.notify_all();
   return static_cast<DWORD>(previous);
 }
@@ -415,6 +438,7 @@ uint64_t SuspendThread(CallContext& c) {
     previous = state->suspendCount.load();
     state->suspendCount.store(previous + 1);
   }
+  if (previous == 0) NoteSuspended();
   if (state == CurrentState() || state->finished.load()) return static_cast<DWORD>(previous);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (state->inGuest.load()) {

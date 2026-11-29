@@ -2523,11 +2523,13 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   frame.gregs[FEXCore::X86State::REG_RSP] = rsp;
   std::array<__uint128_t, FEXCore::Core::CPUState::NUM_XMMS> xmm {};
   std::array<__uint128_t, FEXCore::Core::CPUState::NUM_XMMS> ymmHigh {};
-  ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
-                                              ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
-  for (size_t index = 0; index < call.Xmm.size(); ++index) std::memcpy(&xmm[index], call.Xmm[index].data(), sizeof(xmm[index]));
-  ImplState->Context->SetXMMRegistersFromState(native, xmm.data(),
-                                               ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+  if (!call.IntegerOnly) {  // UnityBridge (M8): 2-4 % of UnityMain went to rebuilding XMM state per call
+    ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
+                                                ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+    for (size_t index = 0; index < call.Xmm.size(); ++index) std::memcpy(&xmm[index], call.Xmm[index].data(), sizeof(xmm[index]));
+    ImplState->Context->SetXMMRegistersFromState(native, xmm.data(),
+                                                 ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+  }
 
   const auto savedRip = frame.rip;
   // UnityBridge (M8): nested, the caller's rsp too. The syscall handler restores it only when the
@@ -2556,9 +2558,11 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   result.Rsp = frame.gregs[FEXCore::X86State::REG_RSP];
   std::copy(std::begin(frame.gregs), std::end(frame.gregs), result.Gpr.begin());
   result.Rflags = ImplState->Context->ReconstructCompactedEFLAGS(native, false, nullptr, 0);
-  ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
-                                              ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
-  for (size_t index = 0; index < xmm.size(); ++index) std::memcpy(result.Xmm[index].data(), &xmm[index], sizeof(xmm[index]));
+  if (!call.IntegerOnly) {
+    ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
+                                                ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+    for (size_t index = 0; index < xmm.size(); ++index) std::memcpy(result.Xmm[index].data(), &xmm[index], sizeof(xmm[index]));
+  }
   result.StopReason = Core::GuestStopReason::Returned;
   frame.rip = savedRip;
   if (nested) frame.gregs[FEXCore::X86State::REG_RSP] = savedRsp;

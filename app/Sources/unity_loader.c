@@ -374,6 +374,13 @@ static void quality_hook(void)
         if (pixel > 1) { set_pixel(1); line("quality: pixel lights %d -> 1 (fewer forward-add passes)", pixel); }
     }
     if (get_probes && set_probes && get_probes()) { set_probes(false); line("quality: realtime reflection probes -> off"); }
+    // Run 118: some drops are the GPU's (the GL worker waits 76-94 % for a drawable): 2x MSAA on an HDR
+    // target of 2202x1119 doubles what is drawn and resolved every frame. Off.
+    void (*set_aa)(int) = (void (*)(int))unity_icall(976, 0x56d614);
+    if (get_aa && set_aa) {
+        const int aa = get_aa();
+        if (aa > 1) { set_aa(0); line("quality: antiAliasing %dx -> off (the GPU's share of the drops)", aa); }
+    }
 }
 
 void ub_il2cpp_set_main_hook(void (*hook)(void));

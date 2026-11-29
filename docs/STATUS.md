@@ -1903,3 +1903,15 @@ that its host checks are done).
     entries of UnityMain and the GL worker in that window (at most 40). It runs for the whole session; the
     full reports still stop after 2 minutes.
 - **IPA run 118** (87d85ed: drop detection) built.
+- **Run 118 (2026-11-29): 30 drops caught**, in three kinds:
+  1. **Game logic** (most in the mini games): UnityMain runs the game's x86 code 20-46 % plus libunity,
+     and the GL worker waits for it.
+  2. **Whole stalls** (0 frames in three quarter-seconds): everything waits, the GL worker even inside
+     guest code. Likely a GC stopping the world.
+  3. **GPU-bound**: the GL worker waits 76-94 % for a drawable from QuartzCore.
+  - Changes:
+    - (1) `Win64Call::IntegerOnly`: CallWin64 skips rebuilding and writing FEX's XMM state for the bridge's
+      and the HLE's calls (integers in, rax out). That was 2-4 % of UnityMain's samples.
+    - (2) SuspendThread/ResumeThread time the stop from the first suspension to the last resumption and log
+      pauses over 30 ms (`world stopped for N ms`), to confirm the GC.
+    - (3) The quality hook also turns 2x MSAA off (QualitySettings.antiAliasing, icall 976).

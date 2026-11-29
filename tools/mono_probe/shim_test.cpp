@@ -2,9 +2,11 @@
 // ub-mono-probe --shim: drives engine/mono_il2cpp the way libunity drives il2cpp, against a real game's
 // Mono runtime on the host. Each check prints ok/FAIL.
 #include "engine/mono_il2cpp.h"
+#include "engine/icall_bridge.h"
 #include "win32/hle.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -31,6 +33,19 @@ template <typename F> F Fn(const char* name) {
   return reinterpret_cast<F>(p);
 }
 
+// Stand-ins for libunity's InternalCalls (native functions: System V here, AAPCS64 on the device).
+float FakeGammaToLinear(float x) { return x * 2.0f + 0.25f; }
+int FakeClosestPowerOfTwo(int v) {
+  if (v < 0) {  // as Unity does: a managed exception from inside the InternalCall
+    auto fromName = reinterpret_cast<void* (*)(void*, const char*, const char*, const char*)>(MonoIl2cpp::Symbol("il2cpp_exception_from_name_msg"));
+    auto corlib = reinterpret_cast<void* (*)()>(MonoIl2cpp::Symbol("il2cpp_get_corlib"));
+    auto raise = reinterpret_cast<void (*)(void*)>(MonoIl2cpp::Symbol("il2cpp_raise_exception"));
+    raise(fromName(corlib(), "System", "ArgumentException", "negative from the icall"));
+    std::abort();  // not reached
+  }
+  return v + 1000;
+}
+
 } // namespace
 
 int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
@@ -41,7 +56,13 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
     g_cbs[g_ncbs] = cb;
     return runtime.BindCallback(kTramps[g_ncbs++], name).value_or(0);
   };
+  IcallBridge::Init(&runtime);
   Check(MonoIl2cpp::Init(lookup, call, make, cfg), "layer bound to the Mono DLL");
+  // Registered before il2cpp_init, as libunity does: they wait for the assemblies.
+  auto addIcall = Fn<void (*)(const char*, const void*)>("il2cpp_add_internal_call");
+  addIcall("UnityEngine.Mathf::GammaToLinearSpace", reinterpret_cast<const void*>(&FakeGammaToLinear));
+  addIcall("UnityEngine.Mathf::ClosestPowerOfTwo", reinterpret_cast<const void*>(&FakeClosestPowerOfTwo));
+  addIcall("UnityEngine.NoSuchClass::Nothing", reinterpret_cast<const void*>(&FakeClosestPowerOfTwo));
 
   using V = void*;
   auto init = Fn<int (*)(const char*)>("il2cpp_init");
@@ -200,6 +221,30 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
   // A vtable passed as a class (an object's first word, read inline) is taken as its class.
   V vtableAsClass = *static_cast<V*>(s);
   Check(std::string(className(vtableAsClass)) == "String", "an object's vtable works as its class handle");
+
+  // InternalCalls: managed code calls the native functions through the reverse thunks.
+  V mathf = classFromName(core, "UnityEngine", "Mathf");
+  V g2l = mathf ? methodFromName(mathf, "GammaToLinearSpace", 1) : nullptr;
+  float fin = 1.5f;
+  V fargs[1] = {&fin};
+  exc = nullptr;
+  V fr = g2l ? invoke(g2l, nullptr, fargs, &exc) : nullptr;
+  Check(fr && !exc && *static_cast<float*>(unbox(fr)) == 3.25f, "icall with a float argument and result (Mathf.GammaToLinearSpace)");
+  V cpot = mathf ? methodFromName(mathf, "ClosestPowerOfTwo", 1) : nullptr;
+  int32_t iin = 5;
+  V iargs[1] = {&iin};
+  V ir = cpot ? invoke(cpot, nullptr, iargs, &exc) : nullptr;
+  Check(ir && *static_cast<int32_t*>(unbox(ir)) == 1005, "icall with an int argument (Mathf.ClosestPowerOfTwo)");
+  int32_t neg = -3;
+  V nargs[1] = {&neg};
+  exc = nullptr;
+  invoke(cpot, nullptr, nargs, &exc);
+  formatExc(exc, text, sizeof(text));
+  Check(exc && std::strstr(text, "negative from the icall"), "exception raised inside an icall reaches the managed caller");
+  ir = invoke(cpot, nullptr, iargs, &exc);
+  Check(ir && *static_cast<int32_t*>(unbox(ir)) == 1005, "the thread is fine after it (icall again)");
+  Check(Fn<void* (*)(const char*)>("il2cpp_resolve_icall")("UnityEngine.Mathf::ClosestPowerOfTwo") ==
+            reinterpret_cast<void*>(&FakeClosestPowerOfTwo), "resolve_icall gives the registered function");
 
   std::printf("  %s (%d failed)\n", g_failures ? "SHIM FAILED" : "SHIM PASSED", g_failures);
   return g_failures ? 1 : 0;

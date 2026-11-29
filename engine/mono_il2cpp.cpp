@@ -2,6 +2,9 @@
 // The il2cpp C API on top of Mono: see mono_il2cpp.h.
 #include "engine/mono_il2cpp.h"
 
+#include "engine/icall_bridge.h"
+#include "engine/il2cpp_intercept.h"
+
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -103,6 +106,8 @@ void NoteAssembly(uint64_t assembly) {
   g_assemblies.push_back(assembly);
 }
 
+void FlushPendingIcalls();
+
 // ---- configuration and start --------------------------------------------------------------------
 
 void Noop() {}
@@ -158,6 +163,7 @@ int Init(const char* domainName) {
   }
   Log("Mono domain %#llx, %d assemblies opened from %s", static_cast<unsigned long long>(g_domain), opened,
       g_config.managedDir.c_str());
+  FlushPendingIcalls();
   return 1;
 }
 int InitUtf16(const char16_t* domainName) { (void)domainName; return Init(nullptr); }
@@ -438,7 +444,11 @@ uint64_t RuntimeInvokeConvertArgs(uint64_t m, void* obj, uint64_t* args, int cou
   for (int i = 0; i < count; ++i) M(mono_gc_wbarrier_set_arrayref, array, array + 32 + 8 * static_cast<uint64_t>(i), args[i]);
   return M(mono_runtime_invoke_array, m, U(obj), array, U(exc));
 }
-void RaiseException(uint64_t exc) { M(mono_raise_exception, exc); }
+// Inside an InternalCall the raise goes back through the thunk (IcallBridge::RaiseFromIcall); elsewhere
+// (no managed frame between) Mono raises it itself.
+void RaiseException(uint64_t exc) {
+  if (!IcallBridge::RaiseFromIcall(exc)) M(mono_raise_exception, exc);
+}
 uint64_t ExceptionFromNameMsg(uint64_t image, const char* ns, const char* name, const char* msg) {
   return M(mono_exception_from_name_msg, image, U(ns), U(name), U(msg));
 }
@@ -468,14 +478,49 @@ void UnhandledException(uint64_t ex) { M(mono_print_unhandled_exception, ex); }
 void RuntimeUnhandledExceptionPolicySet(int policy) { M(mono_runtime_unhandled_exception_policy_set, static_cast<uint64_t>(policy)); }
 
 // ---- icalls -------------------------------------------------------------------------------------
+// libunity registers its InternalCalls as native functions. Mono calls them from JIT code with the
+// Microsoft x64 convention, so each goes to Mono as a reverse thunk (IcallBridge) whose argument kinds come
+// from the managed declaration, read through this layer's own il2cpp API (Il2cppIntercept::DeriveSignature).
+// Registrations made before il2cpp_init wait for the assemblies.
+
+std::vector<std::pair<std::string, void*>> g_pendingIcalls;
+struct IcallStats { size_t registered = 0, absent = 0, failed = 0; } g_icallStats;
+
+void RegisterIcallThunk(const char* name, void* fn) {
+  std::string error;
+  const auto sig = Il2cppIntercept::DeriveSignature(name, &error);
+  if (!sig) {
+    const bool absent = error.find("in the metadata") != std::string::npos;  // stripped or never declared
+    if (absent) ++g_icallStats.absent;
+    else if (g_icallStats.failed++ < 20) Log("icall %s not bridged: %s", name, error.c_str());
+    return;
+  }
+  const auto stub = IcallBridge::Make(reinterpret_cast<uintptr_t>(fn), *sig);
+  if (!stub) { if (g_icallStats.failed++ < 20) Log("icall %s: no thunk slot", name); return; }
+  M(mono_add_internal_call, U(name), *stub);
+  ++g_icallStats.registered;
+}
 
 void AddInternalCall(const char* name, void* fn) {
   if (!name) return;
   {
     std::scoped_lock lock {g_mutex};
     g_icalls[name] = fn;
+    if (g_domain == 0) { g_pendingIcalls.emplace_back(name, fn); return; }
   }
   if (g_icallRegistrar) g_icallRegistrar(name, fn);
+}
+
+void FlushPendingIcalls() {
+  std::vector<std::pair<std::string, void*>> pending;
+  {
+    std::scoped_lock lock {g_mutex};
+    pending.swap(g_pendingIcalls);
+  }
+  for (const auto& [name, fn] : pending) if (g_icallRegistrar) g_icallRegistrar(name.c_str(), fn);
+  if (!pending.empty())
+    Log("icalls: %zu registered with thunks, %zu not in the assemblies, %zu not bridgeable", g_icallStats.registered,
+        g_icallStats.absent, g_icallStats.failed);
 }
 void* ResolveIcall(const char* name) {
   std::scoped_lock lock {g_mutex};
@@ -702,6 +747,10 @@ bool Init(ExportLookup lookup, GuestCall caller, MakeGuestCallback callbacks, Co
   g_call = caller;
   g_makeCallback = std::move(callbacks);
   g_config = std::move(config);
+  // InternalCall signatures are read through this layer's own il2cpp API.
+  Il2cppIntercept::Init([](std::string_view n) { return Symbol(n); }, [](std::string_view n) { return Symbol(n); }, true);
+  if (!g_icallRegistrar) g_icallRegistrar = &RegisterIcallThunk;
+  if (const auto raiser = g_lookup("mono_raise_exception")) IcallBridge::SetExceptionRaiser(*raiser);
   const char* required[] = {"mono_jit_init_version", "mono_domain_assembly_open", "mono_runtime_invoke", "mono_class_get_userdata_offset"};
   bool ok = true;
   for (const char* r : required) if (!Export(r)) ok = false;

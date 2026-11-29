@@ -69,4 +69,12 @@ void Init(Win32::Runtime* runtime);
 // each call makes a new thunk.
 std::optional<uintptr_t> Make(uintptr_t fn, const Signature& signature);
 
+// M10 (Mono): `guestRaiser` (mono_raise_exception) receives managed exceptions raised inside InternalCalls.
+// While it is set, each thunk notes where its native call started; RaiseFromIcall(exception), called from
+// inside such a call, abandons the native frames (longjmp, as il2cpp's C++ throw would leave them) and the
+// guest continues in the raiser as if the managed caller had called it. Returns false when the calling
+// thread is not inside a thunk's native call.
+void SetExceptionRaiser(uintptr_t guestRaiser);
+bool RaiseFromIcall(uint64_t exception);
+
 } // namespace UnityBridge::IcallBridge

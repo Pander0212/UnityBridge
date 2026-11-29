@@ -12,6 +12,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <csetjmp>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -68,8 +70,48 @@ uint64_t Extend(Kind k, uint64_t v) {
   }
 }
 
+// M10 (Mono): a managed exception raised inside an InternalCall. il2cpp throws a C++ exception there; Mono's
+// mono_raise_exception would unwind straight past the host frames of this call. So the raise jumps back
+// here (RaiseFromIcall), and the guest leaves the stub as if the managed caller had called the raiser
+// itself: its registers as at the call, rcx = the exception, rip = the raiser, rsp at the return address.
+std::atomic<uintptr_t> g_raiser {0};
+struct IcallFrame {
+  jmp_buf jump;
+  uint64_t exception = 0;
+  IcallFrame* outer = nullptr;
+};
+thread_local IcallFrame* t_frame = nullptr;
+
+void ResumeInRaiser(CallContext& c, uint64_t exception) {
+  for (int i = 0; i < 16; ++i) c.resumeGpr[i] = c.x86[i];
+  for (int i = 0; i < 16; ++i) std::memcpy(c.resumeXmm[i], c.xmmFull[i], 16);
+  c.resumeGpr[1] = exception;  // rcx
+  c.resumeGpr[4] = c.rsp;      // rsp: the return address into the managed caller, as at a call
+  c.resumeRip = g_raiser.load();
+  c.resume = true;
+}
+
+uint64_t MarshalCall(const Thunk& t, CallContext& c);
+
 uint64_t Marshal(size_t index, CallContext& c) {
   const Thunk& t = g_thunks[index];
+  if (g_raiser.load() != 0 && c.haveState) {
+    IcallFrame frame;
+    frame.outer = t_frame;
+    t_frame = &frame;
+    if (setjmp(frame.jump) != 0) {
+      t_frame = frame.outer;
+      ResumeInRaiser(c, frame.exception);
+      return 0;
+    }
+    const uint64_t r = MarshalCall(t, c);
+    t_frame = frame.outer;
+    return r;
+  }
+  return MarshalCall(t, c);
+}
+
+uint64_t MarshalCall(const Thunk& t, CallContext& c) {
   uint64_t raw[kMaxArgs];
   for (unsigned i = 0; i < t.sig.argCount; ++i) {
     if (IsFloat(t.sig.args[i])) {
@@ -103,6 +145,15 @@ constexpr std::array<Win32::Handler, sizeof...(I)> MakeHandlers(std::index_seque
 constexpr auto kHandlers = MakeHandlers(std::make_index_sequence<kMaxThunks>());
 
 } // namespace
+
+void SetExceptionRaiser(uintptr_t guestRaiser) { g_raiser.store(guestRaiser); }
+
+bool RaiseFromIcall(uint64_t exception) {
+  IcallFrame* frame = t_frame;
+  if (frame == nullptr) return false;
+  frame->exception = exception;
+  longjmp(frame->jump, 1);
+}
 
 bool FitsRegisters(const Signature& signature) {
   return signature.argCount <= kMaxArgs && StackSlots(signature) == 0;

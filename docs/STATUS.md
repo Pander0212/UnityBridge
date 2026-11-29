@@ -2205,3 +2205,21 @@ that its host checks are done).
   - Win32: `GetLocaleInfoA`.
   - Next: icall thunks. Mono calls libunity's icalls with the Win64 convention; argument kinds come from
     the managed signature.
+- **M10d (2026-11-29): InternalCalls for Mono.**
+  - `il2cpp_add_internal_call` in the layer keeps the registrations until `il2cpp_init` has opened the
+    assemblies. Then each one gets a reverse thunk (`IcallBridge::Make`): its argument kinds come from the
+    managed declaration via `Il2cppIntercept::DeriveSignature`, which runs on the layer's own il2cpp API.
+    The thunk goes to `mono_add_internal_call`.
+  - **Exceptions raised inside an icall.** il2cpp throws a C++ exception there. Mono's
+    `mono_raise_exception` would unwind past the host frames. While a raiser is set
+    (`IcallBridge::SetExceptionRaiser`, i.e. Mono mode), each thunk `setjmp`s around its native call.
+    `il2cpp_raise_exception` inside one `longjmp`s back. The guest then leaves the stub through the
+    existing resume path, as if the managed caller had called `mono_raise_exception(exc)` itself: the
+    registers as at the call, and rsp at the return address. il2cpp mode is unchanged.
+  - Host checks, now 36 of 36:
+    - `Mathf.GammaToLinearSpace(float)` (a float argument and result, through the thunk);
+    - `Mathf.ClosestPowerOfTwo(int)`;
+    - an ArgumentException raised by the native function reaches the managed caller, and the thread
+      makes further icalls normally;
+    - an unknown icall is counted as absent;
+    - `resolve_icall`.

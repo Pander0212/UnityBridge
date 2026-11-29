@@ -94,7 +94,9 @@ struct GameScreen: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            GameView(onReady: onReady).ignoresSafeArea()
+            // Inside the safe area (run 109: menus' close buttons sat under the rounded corners and the
+            // Dynamic Island, out of reach); the black background still fills the rest.
+            GameView(onReady: onReady)
             HStack(spacing: 6) {
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
@@ -105,7 +107,7 @@ struct GameScreen: View {
             }
             .padding(10)
         }
-        .background(Color.black)
+        .background(Color.black.ignoresSafeArea())
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear { Orientation.request(.landscape) }

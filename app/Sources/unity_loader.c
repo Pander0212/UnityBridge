@@ -1439,6 +1439,126 @@ static void *hang_watch(void *arg)
     }
     return NULL;
 }
+
+// ---- where the engine's time goes (M8: Snapshot! runs at 6-9 FPS) ---------------------------------
+// Every 5 ms UnityMain and the GL worker are stopped for a moment and their pc noted: in which library
+// (Husk's for the Android ones, dyld's for the app's), or in neither (FEXCore's JIT code: the game's
+// x86 code). Every 15 s, for the first two minutes, the shares are logged.
+#if defined(__APPLE__)
+#define PROF_BUCKETS 48
+typedef struct { const char *name; unsigned long n; } prof_bucket;
+static prof_bucket g_prof[2][PROF_BUCKETS];
+static unsigned long g_prof_total[2];
+
+static void prof_note(int which, const char *name)
+{
+    g_prof_total[which]++;
+    for (int i = 0; i < PROF_BUCKETS; i++) {
+        if (!g_prof[which][i].name) { g_prof[which][i].name = name; g_prof[which][i].n = 1; return; }
+        if (g_prof[which][i].name == name || !strcmp(g_prof[which][i].name, name)) { g_prof[which][i].n++; return; }
+    }
+}
+
+// A stable name for where `pc` is: interned so the buckets can keep the pointer.
+static const char *prof_where(uint64_t pc)
+{
+    static char interned[256][96];
+    static int ninterned;
+    char buf[96];
+    const char *lib = NULL;
+    const void *sa = NULL;
+    const char *sym = tl_ld_symbol_at((const void *)pc, &lib, &sa);
+    Dl_info di;
+    if (lib) {
+        const char *slash = strrchr(lib, '/');
+        (void)sym;
+        snprintf(buf, sizeof(buf), "%s", slash ? slash + 1 : lib);
+    } else if (dladdr((const void *)pc, &di) && di.dli_fname) {
+        const char *slash = strrchr(di.dli_fname, '/');
+        const char *base = slash ? slash + 1 : di.dli_fname;
+        if (!strcmp(base, "UnityBridgeProbe") && di.dli_sname) snprintf(buf, sizeof(buf), "app:%.60s", di.dli_sname);
+        else snprintf(buf, sizeof(buf), "%s", base);
+    } else {
+        snprintf(buf, sizeof(buf), "JIT (game code under FEX)");
+    }
+    for (int i = 0; i < ninterned; i++) if (!strcmp(interned[i], buf)) return interned[i];
+    if (ninterned >= 256) return "other";
+    snprintf(interned[ninterned], sizeof(interned[0]), "%s", buf);
+    return interned[ninterned++];
+}
+
+static int prof_cmp(const void *a, const void *b)
+{
+    const prof_bucket *x = a, *y = b;
+    return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
+}
+
+static void prof_report(int which, const char *who)
+{
+    if (!g_prof_total[which]) return;
+    prof_bucket sorted[PROF_BUCKETS];
+    memcpy(sorted, g_prof[which], sizeof(sorted));
+    qsort(sorted, PROF_BUCKETS, sizeof(sorted[0]), prof_cmp);
+    char out[900];
+    size_t k = 0;
+    for (int i = 0; i < 10 && sorted[i].name && k + 100 < sizeof(out); i++)
+        k += (size_t)snprintf(out + k, sizeof(out) - k, "%s%s %.0f%%", i ? ", " : "", sorted[i].name,
+                              100.0 * (double)sorted[i].n / (double)g_prof_total[which]);
+    line("profile %s (%lu samples): %s", who, g_prof_total[which], out);
+    memset(g_prof[which], 0, sizeof(g_prof[which]));
+    g_prof_total[which] = 0;
+}
+
+static void *profiler(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("UB profiler");
+    mach_port_t ports[2] = {0, 0};
+    const char *names[2] = {"UnityMain", "UnityGfxDeviceWorker"};
+    for (int round = 0; round < 8; round++) {
+        for (int tick = 0; tick < 3000; tick++) {  // 15 s
+            usleep(5000);
+            for (int w = 0; w < 2; w++) {
+                if (!ports[w]) {
+                    if (tick % 200) continue;
+                    thread_act_array_t list;
+                    mach_msg_type_number_t count = 0;
+                    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) continue;
+                    for (mach_msg_type_number_t i = 0; i < count; i++) {
+                        char nm[64] = "";
+                        pthread_t pt = pthread_from_mach_thread_np(list[i]);
+                        if (pt) pthread_getname_np(pt, nm, sizeof(nm));
+                        if (!ports[w] && !strcmp(nm, names[w])) ports[w] = list[i];
+                        else mach_port_deallocate(mach_task_self(), list[i]);
+                    }
+                    vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(list[0]));
+                    if (!ports[w]) continue;
+                }
+                arm_thread_state64_t st;
+                mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+                if (thread_suspend(ports[w]) != KERN_SUCCESS) { ports[w] = 0; continue; }
+                const kern_return_t kr = thread_get_state(ports[w], ARM_THREAD_STATE64, (thread_state_t)&st, &n);
+                thread_resume(ports[w]);
+                if (kr != KERN_SUCCESS) continue;
+                prof_note(w, prof_where((uint64_t)arm_thread_state64_get_pc(st)));
+            }
+        }
+        line("profile: %lu frames presented so far", tl_egl_frames_presented());
+        prof_report(0, "UnityMain");
+        prof_report(1, "GL worker");
+    }
+    return NULL;
+}
+
+static void start_profiler(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, profiler, NULL) == 0) pthread_detach(t);
+}
+#else
+static void start_profiler(void) {}
+#endif
+
 static void start_hang_watch(void)
 {
     atexit(on_exit_dump);
@@ -1557,6 +1677,7 @@ int ub_unity_engine_run(const char *unity_dir, const char *game_data, const char
     const bool running = tl_unity_run();
     line("tl_unity_run -> %s", running ? "UnityMain started" : "false");
     if (running) start_hang_watch();
+    if (running) start_profiler();
     char report[2048];
     for (int s = 1; running && s <= 60; s++) {
         ui_looper_run(1000);

@@ -1801,3 +1801,14 @@ that its host checks are done).
   (framebuffer 0) is drawn with the upper-left origin too. Every target is then upper-left, as on D3D,
   and the copy into the window turns the rows over once more. Blit detection stays, for engines that blit.
 - **IPA run 109** (d5adf75: window upper-left too) built.
+- **Run 109 on the device (2026-11-29): the picture is right** (orientation, colours), with three
+  problems left:
+  - The main character is see-through in places. Cause open; the user is asked for a screenshot.
+  - Menus' close buttons lie outside the screen. The game view covered the whole screen, under the
+    rounded corners and the Dynamic Island. Fix: the game view stays inside the safe area, with a black
+    background around it.
+  - Speed: 245 -> 514 frames from 30 s to 60 s, about 9 FPS; the user sees 6 in the game. Next build has a
+    **sampling profiler**: every 5 ms the pc of UnityMain and of the GL worker (UnityGfxDeviceWorker) is
+    read through Mach and assigned to a library (Husk's loader for the Android libraries, dladdr for the
+    app's). Anything in neither counts as FEXCore's JIT code, i.e. the game's x86 code. Every 15 s for two
+    minutes the shares go into the log ("profile UnityMain: ...").

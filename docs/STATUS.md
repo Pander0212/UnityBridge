@@ -1877,3 +1877,4 @@ that its host checks are done).
     (names +0x1777018, functions +0x177db50; indices 935/936, used only if the entry points where this
     build has the function). It logs quality level, shadows and antiAliasing once, and turns shadows off
     whenever the game turns them back on.
+- **IPA run 115** (0bf08ff: shadows off) built.

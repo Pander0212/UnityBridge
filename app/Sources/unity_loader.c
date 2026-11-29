@@ -19,6 +19,7 @@
 // loaded, relocated, initialised, its JNI_OnLoad): no graphics yet, and not the engine's own start
 // (initJni/nativeRender), which would initialise il2cpp a second time.
 #define _GNU_SOURCE  // Dl_info/dladdr on glibc (the host syntax check); Darwin has them anyway
+#include "husk-tl-audio.h"
 #include "husk-tl-bionic.h"
 #include "husk-tl-dexindex.h"
 #include "husk-tl-egl.h"
@@ -1533,6 +1534,12 @@ static bool start(const char *apk, const char *app_data, const char *frames)
             line("graphics: no libANGLE-shared.dylib in the app's Frameworks: the engine has no EGL");
         }
     }
+    // Sound (M9): Husk's FMOD device (org.fmod.FMODAudioDevice) hands each mixed block to
+    // tl_cocos_audio_hook, which only Husk's own app launcher sets (tl_audio_install, before it starts any
+    // engine). Started directly, the hook stayed NULL and every block was dropped: FMOD mixed, nothing
+    // played (runs 92-129, "no sound at all"). The hook writes to an AudioQueue (24 kHz doubled to 48 kHz).
+    tl_audio_install();
+    line("sound: FMOD's output goes to an AudioQueue (Husk's tl_audio_install)");
     line("tl_unity_start: libmain.so JNI_OnLoad, then NativeLoader.load (libunity.so) ...");
     const bool started = tl_unity_start(&cfg);
     line("tl_unity_start -> %s", started ? "true" : "false");

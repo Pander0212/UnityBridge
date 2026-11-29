@@ -2086,3 +2086,16 @@ that its host checks are done).
     is Unity's start-up check for the SurfaceTexture path, which is no longer used.
   - Next for video: sound. That needs AAC decoding (AudioToolbox) as a second backend; then audio tracks
     are listed.
+- **No sound at all, in the whole game** (the user, after run 129). FMOD is not at fault: it mixed at
+  24 kHz (`fmod: FMODAudioDevice playing`). The cause is on our side:
+  - Husk's FMOD device hands each block to `tl_cocos_audio_hook`, and only Husk's own app launcher sets
+    that hook (`tl_audio_install()`, before it starts any engine).
+  - The loader calls `tl_unity_start` directly, so the hook was NULL and every block was dropped. No
+    `audio: output running` line in any log.
+  - Fix: the loader calls `tl_audio_install()` before `tl_unity_start`. FMOD's blocks then go to an
+    AudioQueue (24 kHz doubled to 48 kHz by Husk).
+- **Sound in videos**: AAC through AudioToolbox (`AacBackend` in `engine/android_media_vt.cpp`).
+  - An AudioConverter decodes to interleaved 16-bit PCM. The AudioSpecificConfig goes in as an esds magic
+    cookie, falling back to the bare config.
+  - Audio tracks are listed by default on Apple platforms (still hidden on the host, where no backend
+    decodes them).

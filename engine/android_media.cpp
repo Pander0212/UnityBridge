@@ -49,7 +49,14 @@ std::atomic<BackendFactory> g_factory {
     nullptr
 #endif
 };
-std::atomic<bool> g_audio {false};
+// Audio tracks are listed where a backend decodes AAC (Apple: AudioToolbox).
+std::atomic<bool> g_audio {
+#if defined(__APPLE__)
+    true
+#else
+    false
+#endif
+};
 GuestIo g_io;
 
 long HostPread(int fd, void* data, size_t size, long offset) { return ::pread(fd, data, size, offset); }

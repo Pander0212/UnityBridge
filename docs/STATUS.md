@@ -2018,3 +2018,17 @@ that its host checks are done).
   - Only two quarter-second drops were logged in ~14,400 frames, so frame pacing is mostly steady.
   - The log ends at ~14,400 frames (a few minutes of play) with no crash report. That is too short to show
     the app now lives past the old ~20-minute limit. Next: a long session (20+ minutes) on the same IPA.
+- **Run 128, long session (2026-11-29): more than 20 minutes without a crash.** The user stopped playing
+  at ~92,400 frames (~25 minutes).
+  - PlayerPrefs persist: on the second start, `UB_PREFS 15 PlayerPrefs entries read from .../playerprefs.txt`.
+  - The footprint stays flat at 2.32-2.54 GB over 23 dumps, ~1.55 GB below the limit. Graphics memory
+    (tag 100) holds at ~1.05 GB.
+  - Tag 2 still creeps by ~2 MiB a minute (DefaultMallocZone 169 MiB, 650 k blocks at the end). That would
+    take hours to matter.
+  - The remaining sources are Husk Java objects that are never freed:
+    - the per-message boxes of the looper thread (`tl_jni_new_object`/`field_slot` <- `box` <- `looper_thread`);
+    - touch MotionEvents (`tl_input_motion_event`);
+    - one remaining Uri.encode-style JNI call (`ME_obtainCopy` <- libunity+0x16855e8).
+  - Only 14 quarter-second drops in 25 minutes. In most of them the GL worker waits for a drawable
+    (QuartzCore): frames just over 16.7 ms that fall to 30 FPS on the 60 Hz display.
+  - The goal for Snapshot! (steady 30+ FPS, no crash) is met on this IPA.

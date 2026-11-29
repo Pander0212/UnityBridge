@@ -1953,3 +1953,4 @@ that its host checks are done).
 - **Run 122 (2026-11-29): crash right at start, in the leak finder itself.** A FEX thread allocating in
   HeapFree's path had garbage in its frame chain (fp 0xffff...ff0), and the walk read through it. Fix: the
   walk follows frames only within the thread's own stack (pthread stack bounds, cached per thread).
+- **IPA run 123** (717234f: bounded leak-finder walk) built.

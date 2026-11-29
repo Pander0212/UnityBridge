@@ -2108,3 +2108,27 @@ that its host checks are done).
     The game evidently plays this clip without its own sound. The AAC path stays in place for clips that
     use it.
   - ~22,000 frames, 18 quarter-second drops, footprint flat at 2.38-2.51 GB.
+
+## M10: Mono games (planned, 2026-11-29)
+
+- The user's priorities: logging and diagnostics stay (Mono and further Unity versions come next). The
+  remaining ~2 MiB/min leak and the shadows are deferred.
+- **The core problem:** Unity's Android player has Mono only for 32-bit ARMv7 (`Variations/mono/*/Libs/`
+  has only `armeabi-v7a`). An iPhone runs only arm64, so the Android Mono player cannot be used.
+- **The plan:**
+  - The game's own **Windows x64 Mono runtime** (`MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll`)
+    runs under FEX, the same way GameAssembly.dll does. Mono's JIT emits x64 code at run time, and FEX
+    translates it.
+  - The arm64 **il2cpp** libunity stays. A new layer answers its 234 `il2cpp_*` imports from Mono's
+    embedding API (`mono_*`), and the bridge would point at that layer instead of GameAssembly's exports.
+    This works because libunity asks for object layout through the API
+    (`il2cpp_array_object_header_size`, `il2cpp_offset_of_array_length_in_array_object_header`,
+    `il2cpp_class_get_userdata_offset`, ...). The icall names are the same, because a Mono build's
+    UnityEngine*.dll carry the same InternalCalls.
+- **To check first:**
+  - Whether FEX on iOS handles code that a guest generates (Mono writes and runs RWX pages; self-modifying
+    code invalidation).
+  - Where libunity reads il2cpp structures directly instead of through the API.
+  - How il2cpp-only concepts (MethodInfo with invoker pointers, Il2CppClass fields) map to Mono.
+- **Needs:** a Mono test game from the user (with `<Game>_Data/Managed/Assembly-CSharp.dll` and
+  `MonoBleedingEdge/`), its Unity version, and Unity's Android player (il2cpp arm64) for that version.

@@ -340,6 +340,9 @@ static void *unity_icall(unsigned index, uint32_t expect)
 
 static void quality_hook(void)
 {
+    // Run 115 died during start-up with no report: the first il2cpp call on UnityMain came long before
+    // Unity had made its quality settings. So nothing happens until the game has drawn 300 frames.
+    if (tl_unity_frames() < 300) return;
     static int said;
     int (*get_shadows)(void) = (int (*)(void))unity_icall(935, 0x56d10c);
     void (*set_shadows)(int) = (void (*)(int))unity_icall(936, 0x56d130);

@@ -1878,3 +1878,6 @@ that its host checks are done).
     build has the function). It logs quality level, shadows and antiAliasing once, and turns shadows off
     whenever the game turns them back on.
 - **IPA run 115** (0bf08ff: shadows off) built.
+- **Run 115 (2026-11-29): crash at start-up**, twice. The log ends just after the engine opens the il2cpp
+  bridge, with no fault report. The quality hook ran on UnityMain's first il2cpp call, long before Unity
+  had its quality settings. Fix: the hook does nothing until 300 frames have been drawn.

@@ -1684,7 +1684,7 @@ static void prof_report(int which, const char *who)
 typedef void (malloc_logger_t)(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t result, uint32_t skip);
 extern malloc_logger_t *malloc_logger;
 #define LEAK_SLOTS (1u << 18)
-#define LEAK_SITES 4096u
+#define LEAK_SITES 65536u
 typedef struct { uintptr_t ptr; uint32_t size, site; } leak_slot;
 typedef struct { uintptr_t pc[3]; uint64_t live; uint32_t n; } leak_site;
 static leak_slot *g_leak_slots;
@@ -1693,13 +1693,17 @@ static os_unfair_lock g_leak_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint32_t g_leak_tick;
 static uintptr_t g_malloc_lo, g_malloc_hi;  /* libsystem_malloc's text, to skip its frames */
 
+// Run 123: keyed by all three frames, the table (then 4096) filled within minutes with the game's
+// code's many distinct return addresses, and everything after was dropped. Now keyed by the nearest
+// frame only (the two outer ones are those of its first sample), in a bigger table, with the drops counted.
+static uint64_t g_leak_dropped, g_leak_live_total;
 static uint32_t leak_site_of(const uintptr_t pc[3])
 {
-    uint32_t h = (uint32_t)((pc[0] >> 2) * 2654435761u ^ (pc[1] >> 2) * 40503u ^ (pc[2] >> 2)) % LEAK_SITES;
-    for (uint32_t probe = 0; probe < LEAK_SITES; probe++, h = (h + 1) % LEAK_SITES) {
+    uint32_t h = (uint32_t)((pc[0] >> 2) * 2654435761u) % LEAK_SITES;
+    for (uint32_t probe = 0; probe < 64; probe++, h = (h + 1) % LEAK_SITES) {
         leak_site *s = &g_leak_sites[h];
-        if (!s->n && !s->pc[0]) { s->pc[0] = pc[0]; s->pc[1] = pc[1]; s->pc[2] = pc[2]; return h; }
-        if (s->pc[0] == pc[0] && s->pc[1] == pc[1] && s->pc[2] == pc[2]) return h;
+        if (!s->pc[0]) { s->pc[0] = pc[0] ? pc[0] : 1; s->pc[1] = pc[1]; s->pc[2] = pc[2]; return h; }
+        if (s->pc[0] == (pc[0] ? pc[0] : 1)) return h;
     }
     return UINT32_MAX;
 }
@@ -1718,6 +1722,7 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
         for (uint32_t probe = 0; probe < 32; probe++, h = (h + 1) % LEAK_SLOTS) {
             if (g_leak_slots[h].ptr == freed) {
                 leak_site *st = &g_leak_sites[g_leak_slots[h].site];
+                if (g_leak_live_total >= g_leak_slots[h].size) g_leak_live_total -= g_leak_slots[h].size;
                 if (st->live >= g_leak_slots[h].size) st->live -= g_leak_slots[h].size;
                 if (st->n) st->n--;
                 g_leak_slots[h].ptr = 1;  /* a tombstone: probing goes on past it */
@@ -1746,16 +1751,20 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
     }
     os_unfair_lock_lock(&g_leak_lock);
     const uint32_t site = leak_site_of(pc);
+    bool kept = false;
     if (site != UINT32_MAX) {
         uint32_t h = (uint32_t)((made >> 4) * 2654435761u) % LEAK_SLOTS;
         for (uint32_t probe = 0; probe < 32; probe++, h = (h + 1) % LEAK_SLOTS) {
             if (g_leak_slots[h].ptr <= 1) {
                 g_leak_slots[h].ptr = made; g_leak_slots[h].size = (uint32_t)size; g_leak_slots[h].site = site;
                 g_leak_sites[site].live += size; g_leak_sites[site].n++;
+                g_leak_live_total += size;
+                kept = true;
                 break;
             }
         }
     }
+    if (!kept) g_leak_dropped++;
     os_unfair_lock_unlock(&g_leak_lock);
 }
 
@@ -1800,7 +1809,10 @@ static void leak_report(void)
         memmove(&top[at + 1], &top[at], sizeof(top[0]) * (size_t)(TOP - 1 - at));
         top[at] = *s;
     }
+    const uint64_t total = g_leak_live_total, dropped = g_leak_dropped;
     os_unfair_lock_unlock(&g_leak_lock);
+    line("leak finder: ~%llu MiB live in all samples (x16), %llu samples dropped (tables full)",
+         (unsigned long long)((total * 16) >> 20), (unsigned long long)dropped);
     for (int k = 0; k < TOP && top[k].live; k++) {
         g_prof_symbols = true;
         const char *a = prof_where(top[k].pc[0]), *b = prof_where(top[k].pc[1]), *c = prof_where(top[k].pc[2]);

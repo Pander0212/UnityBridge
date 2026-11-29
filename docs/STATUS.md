@@ -1954,3 +1954,9 @@ that its host checks are done).
   HeapFree's path had garbage in its frame chain (fp 0xffff...ff0), and the walk read through it. Fix: the
   walk follows frames only within the thread's own stack (pthread stack bounds, cached per thread).
 - **IPA run 123** (717234f: bounded leak-finder walk) built.
+- **Run 123 (2026-11-29): the leak finder ran but missed the leak.** Tag 2 grew 28 -> 945 MiB, while the
+  top call sites held a steady 2-5 MiB each (Metal, AGX, objc, libc++abi, the game's code). The site table
+  (4096, keyed by three frames) had filled within minutes with the game's code's many distinct return
+  addresses, and every later sample was dropped. Now it is keyed by the nearest frame, with 65,536 sites.
+  The report also gives the total live sampled bytes (to compare with the tag-2 growth) and the number of
+  samples dropped.

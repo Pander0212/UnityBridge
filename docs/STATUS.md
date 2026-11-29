@@ -1986,3 +1986,4 @@ that its host checks are done).
   - JNI tracing showed `Choreographer$FrameCallback.doFrame` proxy invocations every frame (a C#
     AndroidJavaProxy). Next: six frames per site (keyed by the nearest two), to see which Java or C# code
     drives these allocations before changing Husk's object lifetime.
+- **IPA run 127** (610b65e: six-frame leak finder) built.

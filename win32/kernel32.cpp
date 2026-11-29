@@ -98,8 +98,8 @@ uint64_t GlobalFree(CallContext& c) {
 }
 
 // ---- virtual memory ----------------------------------------------------------------------
-// Pages are never executable for the host: on iPhone FEXCore translates guest code from
-// ordinary readable memory, so PAGE_EXECUTE_* maps to the matching data protection.
+// On iPhone pages are never executable for the host: FEXCore translates guest code from ordinary
+// readable memory, so PAGE_EXECUTE_* maps to the matching data protection (x86-64 hosts: see below).
 
 constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_DECOMMIT = 0x4000, MEM_RELEASE = 0x8000,
                 MEM_FREE = 0x10000, MEM_PRIVATE = 0x20000;
@@ -114,10 +114,17 @@ std::mutex g_vmMutex;
 std::map<uintptr_t, Reservation> g_reservations;  // by base
 
 int HostProtection(DWORD protect) {
+#if defined(__x86_64__)
+  // Host tests and tools run guest code natively: executable pages must be executable for the host
+  // (M10: Mono's JIT writes its code into PAGE_EXECUTE_READWRITE memory and runs it).
+  const int exec = (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) ? PROT_EXEC : 0;
+#else
+  const int exec = 0;
+#endif
   switch (protect & 0xff) {
   case PAGE_NOACCESS: return PROT_NONE;
-  case PAGE_READONLY: case PAGE_EXECUTE: case PAGE_EXECUTE_READ: return PROT_READ;
-  default: return PROT_READ | PROT_WRITE;
+  case PAGE_READONLY: case PAGE_EXECUTE: case PAGE_EXECUTE_READ: return PROT_READ | exec;
+  default: return PROT_READ | PROT_WRITE | exec;
   }
 }
 
@@ -357,17 +364,32 @@ SlotTable g_tls, g_fls;
 thread_local uint64_t t_tls[kTlsSlots];
 thread_local uint64_t t_fls[kTlsSlots];
 
-uint64_t TlsAlloc(CallContext&) { return g_tls.Alloc(); }
+// As on Windows, the first 64 slots live in the thread's TEB (TlsSlots at +0x1480) and the rest in an
+// array the TEB points at (TlsExpansionSlots, +0x1780). Code may read them from there directly: Mono's
+// JIT inlines `mov rax, gs:[0x1480 + 8 * slot]` (M10). Without a known TEB, t_tls holds them all.
+constexpr size_t kTebTlsSlots = 0x1480, kTebTlsExpansion = 0x1780;
+thread_local uint8_t* t_teb = nullptr;
+
+uint64_t* TlsSlot(DWORD i) {
+  if (t_teb != nullptr && i < 64) return reinterpret_cast<uint64_t*>(t_teb + kTebTlsSlots) + i;
+  return &t_tls[i];
+}
+
+uint64_t TlsAlloc(CallContext&) {
+  const DWORD i = g_tls.Alloc();
+  if (i < kTlsSlots) *TlsSlot(i) = 0;
+  return i;
+}
 uint64_t TlsFree(CallContext& c) { return g_tls.Free(static_cast<DWORD>(c.Arg(0))) ? kTrue : SetError(ERROR_INVALID_PARAMETER, kFalse); }
 uint64_t TlsGetValue(CallContext& c) {
   const auto i = static_cast<DWORD>(c.Arg(0));
   if (i >= kTlsSlots) return SetError(ERROR_INVALID_PARAMETER, 0);
-  return SetError(ERROR_SUCCESS, t_tls[i]);
+  return SetError(ERROR_SUCCESS, *TlsSlot(i));
 }
 uint64_t TlsSetValue(CallContext& c) {
   const auto i = static_cast<DWORD>(c.Arg(0));
   if (i >= kTlsSlots) return SetError(ERROR_INVALID_PARAMETER, kFalse);
-  t_tls[i] = c.Arg(1);
+  *TlsSlot(i) = c.Arg(1);
   return kTrue;
 }
 // FLS callbacks run on FlsFree for the calling thread's value (Windows also runs them for every
@@ -519,6 +541,48 @@ uint64_t QueryPerformanceCounter(CallContext& c) {
   Store<int64_t>(c.Arg(0), ns / 100);
   return kTrue;
 }
+// FILETIME (100 ns since 1601) <-> SYSTEMTIME (eight WORDs: year, month, weekday, day, hour, minute,
+// second, milliseconds), UTC (M10: Mono).
+uint64_t FileTimeToSystemTime(CallContext& c) {
+  const uint64_t ft = Load<uint64_t>(c.Arg(0));
+  if (ft < 116444736000000000ull) return SetError(ERROR_INVALID_PARAMETER, kFalse);
+  const uint64_t since1970 = ft - 116444736000000000ull;
+  const time_t secs = static_cast<time_t>(since1970 / 10'000'000ull);
+  struct tm tm {};
+  gmtime_r(&secs, &tm);
+  const uint64_t out = c.Arg(1);
+  const uint16_t v[8] = {static_cast<uint16_t>(tm.tm_year + 1900), static_cast<uint16_t>(tm.tm_mon + 1),
+                         static_cast<uint16_t>(tm.tm_wday), static_cast<uint16_t>(tm.tm_mday),
+                         static_cast<uint16_t>(tm.tm_hour), static_cast<uint16_t>(tm.tm_min),
+                         static_cast<uint16_t>(tm.tm_sec), static_cast<uint16_t>((since1970 / 10'000ull) % 1000)};
+  for (int k = 0; k < 8; ++k) Store<uint16_t>(out + 2 * k, v[k]);
+  return kTrue;
+}
+
+// The device's local time zone is treated as UTC (the game sees UTC times as local).
+uint64_t SystemTimeToTzSpecificLocalTime(CallContext& c) {
+  for (int k = 0; k < 8; ++k) Store<uint16_t>(c.Arg(2) + 2 * k, Load<uint16_t>(c.Arg(1) + 2 * k));
+  return kTrue;
+}
+
+uint64_t TzSpecificLocalTimeToSystemTime(CallContext& c) { return SystemTimeToTzSpecificLocalTime(c); }
+
+uint64_t SystemTimeToFileTime(CallContext& c) {
+  const uint64_t in = c.Arg(0);
+  struct tm tm {};
+  tm.tm_year = Load<uint16_t>(in) - 1900;
+  tm.tm_mon = Load<uint16_t>(in + 2) - 1;
+  tm.tm_mday = Load<uint16_t>(in + 6);
+  tm.tm_hour = Load<uint16_t>(in + 8);
+  tm.tm_min = Load<uint16_t>(in + 10);
+  tm.tm_sec = Load<uint16_t>(in + 12);
+  const time_t secs = timegm(&tm);
+  if (secs == static_cast<time_t>(-1)) return SetError(ERROR_INVALID_PARAMETER, kFalse);
+  Store<uint64_t>(c.Arg(1), static_cast<uint64_t>(secs) * 10'000'000ull + Load<uint16_t>(in + 14) * 10'000ull +
+                                116444736000000000ull);
+  return kTrue;
+}
+
 uint64_t GetSystemTimeAsFileTime(CallContext& c) {
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   Store<uint64_t>(c.Arg(0), static_cast<uint64_t>(ns / 100) + 116444736000000000ull);  // since 1601-01-01
@@ -657,6 +721,22 @@ uint64_t GetModuleHandleW(CallContext& c) {
   return handle ? handle : SetError(ERROR_MOD_NOT_FOUND, 0);
 }
 
+uint64_t GetModuleHandleA(CallContext& c) {
+  if (c.Arg(0) == 0) {
+    const auto* main = MainModule();
+    return main ? main->base : SetError(ERROR_MOD_NOT_FOUND, 0);
+  }
+  const auto handle = ModuleHandleFor(std::string(c.Ptr<const char>(0)));
+  return handle ? handle : SetError(ERROR_MOD_NOT_FOUND, 0);
+}
+
+uint64_t SetErrorMode(CallContext& c) {
+  static DWORD mode = 0;
+  const DWORD previous = mode;
+  mode = static_cast<DWORD>(c.Arg(0));
+  return previous;
+}
+
 uint64_t GetModuleHandleExW(CallContext& c) {
   constexpr DWORD FROM_ADDRESS = 0x4;
   const auto flags = static_cast<DWORD>(c.Arg(0));
@@ -719,11 +799,49 @@ uint64_t GetModuleFileNameA(CallContext& c) {
 
 // ---- environment and command line --------------------------------------------------------
 
-uint64_t GetEnvironmentVariableW(CallContext&) { return SetError(ERROR_ENVVAR_NOT_FOUND, 0); }
-uint64_t SetEnvironmentVariableW(CallContext&) { return kTrue; }
+// The guest's environment (M10: Mono reads MONO_* variables): names compare case-insensitively.
+std::mutex g_envMutex;
+std::map<std::u16string, std::pair<std::u16string, std::u16string>> g_env;  // upper-case name -> (name, value)
+
+std::u16string EnvKey(std::u16string_view name) {
+  std::u16string k(name);
+  for (auto& ch : k) if (ch >= u'a' && ch <= u'z') ch = static_cast<char16_t>(ch - 32);
+  return k;
+}
+
+uint64_t GetEnvironmentVariableW(CallContext& c) {
+  const auto name = ReadWide(c.Ptr<const char16_t>(0));
+  std::u16string value;
+  {
+    std::scoped_lock lock {g_envMutex};
+    const auto it = g_env.find(EnvKey(name));
+    if (it == g_env.end()) return SetError(ERROR_ENVVAR_NOT_FOUND, 0);
+    value = it->second.second;
+  }
+  const auto size = static_cast<DWORD>(c.Arg(2));
+  if (value.size() + 1 > size) return value.size() + 1;
+  auto* out = c.Ptr<char16_t>(1);
+  std::memcpy(out, value.c_str(), (value.size() + 1) * sizeof(char16_t));
+  return value.size();
+}
+uint64_t SetEnvironmentVariableW(CallContext& c) {
+  const auto name = ReadWide(c.Ptr<const char16_t>(0));
+  std::scoped_lock lock {g_envMutex};
+  if (c.Arg(1) == 0) g_env.erase(EnvKey(name));
+  else g_env[EnvKey(name)] = {name, ReadWide(c.Ptr<const char16_t>(1))};
+  return kTrue;
+}
 uint64_t GetEnvironmentStringsW(CallContext&) {
-  static const char16_t empty[2] = {0, 0};
-  return reinterpret_cast<uint64_t>(empty);
+  // "name=value\0...\0\0", rebuilt on each call (the guest frees nothing it got here).
+  static thread_local std::u16string block;
+  block.clear();
+  {
+    std::scoped_lock lock {g_envMutex};
+    for (const auto& [k, nv] : g_env) { block += nv.first; block += u'='; block += nv.second; block += u'\0'; }
+  }
+  block += u'\0';
+  if (block.size() == 1) block += u'\0';
+  return reinterpret_cast<uint64_t>(block.c_str());
 }
 uint64_t FreeEnvironmentStringsW(CallContext&) { return kTrue; }
 uint64_t GetCommandLineW(CallContext&) {
@@ -765,6 +883,29 @@ uint64_t GetConsoleOutputCP(CallContext&) { return CP_UTF8; }
 
 uint64_t ModuleHandle(const std::string& name) { return ModuleHandleFor(name); }
 
+void NoteCurrentTeb(uintptr_t teb) {
+  auto* t = reinterpret_cast<uint8_t*>(teb);
+  if (t != nullptr) {
+    // Values set before the TEB was known move into it; the expansion slots stay in t_tls.
+    std::memcpy(t + kTebTlsSlots, t_tls, 64 * sizeof(uint64_t));
+    const uint64_t expansion = reinterpret_cast<uint64_t>(&t_tls[64]);
+    std::memcpy(t + kTebTlsExpansion, &expansion, sizeof(expansion));
+  }
+  t_teb = t;
+}
+
+void ForgetCurrentTeb(uintptr_t teb) {
+  if (t_teb == nullptr || reinterpret_cast<uintptr_t>(t_teb) != teb) return;
+  std::memcpy(t_tls, t_teb + kTebTlsSlots, 64 * sizeof(uint64_t));
+  t_teb = nullptr;
+}
+
+void SetGuestEnvironment(std::string_view name, std::string_view value) {
+  const auto n = ToUtf16(std::string(name));
+  std::scoped_lock lock {g_envMutex};
+  g_env[EnvKey(n)] = {n, ToUtf16(std::string(value))};
+}
+
 void SetLastErrorValue(uint32_t error) { t_lastError = error; }
 uint32_t LastErrorValue() { return t_lastError; }
 
@@ -791,12 +932,12 @@ void RegisterKernel32(std::vector<Function>& out) {
   UB_FN(InitializeSListHead);
   UB_FN(GetCurrentProcess); UB_FN(GetCurrentThread); UB_FN(GetCurrentProcessId); UB_FN(GetCurrentThreadId);
   UB_FN(IsDebuggerPresent);
-  UB_FN(QueryPerformanceFrequency); UB_FN(QueryPerformanceCounter); UB_FN(GetSystemTimeAsFileTime);
+  UB_FN(QueryPerformanceFrequency); UB_FN(QueryPerformanceCounter); UB_FN(GetSystemTimeAsFileTime); UB_FN(FileTimeToSystemTime); UB_FN(SystemTimeToFileTime); UB_FN(SystemTimeToTzSpecificLocalTime); UB_FN(TzSpecificLocalTimeToSystemTime);
   UB_FN(Sleep); UB_FN(SleepEx); UB_FN(SwitchToThread);
   UB_FN(GetSystemInfo); out.push_back({k, "GetNativeSystemInfo", &GetSystemInfo});
   UB_FN(IsProcessorFeaturePresent); UB_FN(EncodePointer); UB_FN(DecodePointer);
   UB_FN(GetACP); UB_FN(GetOEMCP); UB_FN(IsValidCodePage); UB_FN(MultiByteToWideChar); UB_FN(WideCharToMultiByte);
-  UB_FN(GetModuleHandleW); UB_FN(GetModuleHandleExW); UB_FN(LoadLibraryExW); UB_FN(LoadLibraryW);
+  UB_FN(GetModuleHandleW); UB_FN(GetModuleHandleA); UB_FN(SetErrorMode); UB_FN(GetModuleHandleExW); UB_FN(LoadLibraryExW); UB_FN(LoadLibraryW);
   UB_FN(FreeLibrary); UB_FN(GetProcAddress); UB_FN(GetModuleFileNameW); UB_FN(GetModuleFileNameA);
   UB_FN(GetEnvironmentVariableW); UB_FN(SetEnvironmentVariableW); UB_FN(GetEnvironmentStringsW);
   UB_FN(FreeEnvironmentStringsW); UB_FN(GetCommandLineW); UB_FN(GetCommandLineA); UB_FN(GetStartupInfoW);

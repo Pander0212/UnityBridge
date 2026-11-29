@@ -166,6 +166,7 @@ struct GuestThread {
   // il2cpp (UnityMain) nests engine -> managed -> engine calls on its one guest stack, deepest while a
   // scene loads: run 71 ran out of 8 MiB loading an area. Unused pages cost nothing.
   explicit GuestThread(size_t stackBytes = 8u << 20) : stack {stackBytes} {}
+  ~GuestThread() { Win32::ForgetCurrentTeb(teb.addr()); }
   HostMemory entry {kPage}, stack, teb {2 * kPage};
   AetherPS4::Fex::GuestEngine::Thread* thread = nullptr;
   uintptr_t tls = 0;
@@ -194,6 +195,7 @@ struct GuestThread {
     std::memcpy(t + 0x48, &tid, 8);
     std::memcpy(t + 0x58, &tls, 8);
     std::memcpy(t + 0x60, &peb, 8);
+    Win32::NoteCurrentTeb(self);  // TLS slots 0-63 in the TEB, as on Windows (M10)
 
     Core::GuestExecutionRequest request;
     request.Rip = entry.addr();

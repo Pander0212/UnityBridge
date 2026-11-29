@@ -98,6 +98,7 @@ void InitTeb(void* teb, uintptr_t stackBase, uintptr_t stackLimit, uintptr_t sel
   put(0x48, tid);
   put(kTebTlsPointerOffset, tlsPointer);
   put(0x60, peb);
+  NoteCurrentTeb(self);  // the caller runs guest code on this thread with gs at `self`
 }
 
 } // namespace UnityBridge::Win32

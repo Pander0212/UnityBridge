@@ -102,10 +102,18 @@ struct ThreadState {
   std::vector<HostEntry> entries;
 };
 
+// Every thread's state by its id (for OpenThread), registered when a thread first needs one.
+std::mutex g_statesMutex;
+std::map<uint64_t, std::weak_ptr<ThreadState>> g_statesById;
+
 std::shared_ptr<ThreadState>& CurrentState() {
   thread_local std::shared_ptr<ThreadState> state = [] {
     auto s = std::make_shared<ThreadState>();
     s->id = ThreadId();
+    {
+      std::scoped_lock lock {g_statesMutex};
+      g_statesById[s->id] = s;
+    }
 #if defined(__APPLE__)
     s->hostTop = reinterpret_cast<uint64_t>(pthread_get_stackaddr_np(pthread_self()));
     s->machThread = mach_thread_self();
@@ -539,6 +547,33 @@ uint64_t DuplicateHandle(CallContext& c) {
   return kTrue;
 }
 
+// OpenThread (M10: Mono opens threads by id to suspend them for its GC): the thread object CreateThread
+// made, if there is one, else a new one on the thread's state.
+uint64_t OpenThread(CallContext& c) {
+  const uint64_t id = static_cast<DWORD>(c.Arg(2));
+  std::shared_ptr<Object> object;
+  {
+    std::scoped_lock lock {g_lock};
+    for (const auto& [h, o] : g_handles)
+      if (auto t = std::dynamic_pointer_cast<Thread>(o); t && t->id == id) { object = t; break; }
+  }
+  if (!object) {
+    std::shared_ptr<ThreadState> state;
+    {
+      std::scoped_lock lock {g_statesMutex};
+      const auto it = g_statesById.find(id);
+      if (it != g_statesById.end()) state = it->second.lock();
+    }
+    if (!state && id == ThreadId()) state = CurrentState();
+    if (!state) return SetError(ERROR_INVALID_PARAMETER, 0);
+    auto t = std::make_shared<Thread>();
+    t->id = id;
+    t->state = state;
+    object = t;
+  }
+  return Insert(std::move(object));
+}
+
 } // namespace
 
 void SetThreadRunner(ThreadRunner runner) { g_threadRunner = runner; }
@@ -610,7 +645,7 @@ void RegisterKernel32Sync(std::vector<Function>& out) {
   UB_FN(CreateMutexW); UB_FN(ReleaseMutex);
   UB_FN(CreateSemaphoreW); UB_FN(ReleaseSemaphore);
   UB_FN(WaitForSingleObjectEx); UB_FN(WaitForMultipleObjectsEx);
-  UB_FN(CloseHandle); UB_FN(DuplicateHandle);
+  UB_FN(CloseHandle); UB_FN(DuplicateHandle); UB_FN(OpenThread);
   UB_FN(CreateThread); UB_FN(ResumeThread); UB_FN(SuspendThread); UB_FN(GetThreadContext); UB_FN(GetExitCodeThread); UB_FN(GetThreadId);
   UB_FN(SetThreadPriority); UB_FN(GetThreadPriority);
   out.push_back({k, "WaitForSingleObject", &WaitForSingleObjectEx});

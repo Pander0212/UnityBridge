@@ -2132,3 +2132,33 @@ that its host checks are done).
   - How il2cpp-only concepts (MethodInfo with invoker pointers, Il2CppClass fields) map to Mono.
 - **Needs:** a Mono test game from the user (with `<Game>_Data/Managed/Assembly-CSharp.dll` and
   `MonoBleedingEdge/`), its Unity version, and Unity's Android player (il2cpp arm64) for that version.
+- **M10a (2026-11-29): the game's Mono runtime runs on the host through the mini Win32.**
+  - Test game: Town of Temptation v0.16 (the user offered five; this is the smallest, 207 MB zip). Unity
+    **2019.2.15f1** (changeset dcb72c2e9334), Mono x64, URP/LWRP 2D. Game files stay in the scratchpad.
+    Unity's Android player 2019.2.15f1 (il2cpp arm64) came from Unity's download server: libunity asks
+    for 202 `il2cpp_*` functions.
+  - `tools/mono_probe` (`ub-mono-probe`, x86-64 host only) loads `mono-2.0-bdwgc.dll` (313 imports),
+    runs DllMain, then calls `mono_set_dirs`, `mono_jit_init_version` and
+    `mono_domain_assembly_open(Assembly-CSharp)` (1,192 types). Through `mono_runtime_invoke` it ran
+    `Environment.ProcessorCount` (4) and `String.Concat` ("Hello from Mono under the mini Win32").
+    No unimplemented import was called.
+  - Win32 additions:
+    - `GetFileAttributesW`, `GetModuleHandleA`, `SetErrorMode`;
+    - `FileTimeToSystemTime`, `SystemTimeToFileTime`, `SystemTimeToTzSpecificLocalTime` and its inverse
+      (local time = UTC);
+    - `GetFileInformationByHandleEx(FileBasicInfo)`, `OpenThread`;
+    - `Add/RemoveVectoredExceptionHandler`, called before the frame-based search;
+    - a real guest environment (`Get/SetEnvironmentVariableW`, `GetEnvironmentStringsW`,
+      `Win32::SetGuestEnvironment`).
+  - **TLS in the TEB**, as on Windows: slots 0-63 at TEB+0x1480 and expansion slots through TEB+0x1780.
+    Mono's JIT inlines `mov rax, gs:[0x1480 + 8 * slot]`, and our values used to live only in host
+    thread_locals. The TEB is noted per thread: `InitTeb`, and the device's `GuestThread::Create` (its
+    TEB page is 16 KiB). `kTebSize` is now 0x2000.
+  - On x86-64 hosts, `PAGE_EXECUTE*` pages are executable, because Mono runs its JIT output natively
+    there. The device is unchanged: FEX translates from readable memory.
+  - `MONO_DEBUG=explicit-null-checks`: JIT code checks for null itself, so a null dereference needs no
+    hardware fault. No guest fault reaches the Win32 SEH yet, on either path.
+  - Next:
+    - Mono under FEX on the device: Mono writes its code at run time, and FEX must notice code that it
+      writes or patches later.
+    - The il2cpp-over-Mono layer for libunity's 202 `il2cpp_*` functions.

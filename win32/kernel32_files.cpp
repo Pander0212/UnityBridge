@@ -336,8 +336,15 @@ uint64_t GetFileInformationByHandleEx(CallContext& c) {
   const auto file = FindFile(c.Arg(0));
   struct stat st {};
   if (!file || ::fstat(file->fd, &st) != 0) return SetError(ERROR_INVALID_HANDLE, kFalse);
-  if (static_cast<DWORD>(c.Arg(1)) != 1 || c.Arg(3) < 24) return SetError(ERROR_INVALID_PARAMETER, kFalse);
   const uint64_t out = c.Arg(2);
+  if (static_cast<DWORD>(c.Arg(1)) == 0 && c.Arg(3) >= 40) {
+    // FileBasicInfo (0): creation, last access, last write, change times (FILETIME), attributes (M10: Mono).
+    const uint64_t t = FileTime(ModifiedTime(st));
+    for (int k = 0; k < 4; ++k) Store<uint64_t>(out + 8 * k, t);
+    Store<DWORD>(out + 32, Attributes(st));
+    return kTrue;
+  }
+  if (static_cast<DWORD>(c.Arg(1)) != 1 || c.Arg(3) < 24) return SetError(ERROR_INVALID_PARAMETER, kFalse);
   Store<int64_t>(out, st.st_size);
   Store<int64_t>(out + 8, st.st_size);
   Store<DWORD>(out + 16, static_cast<DWORD>(st.st_nlink));
@@ -357,6 +364,12 @@ uint64_t GetFileAttributesExW(CallContext& c) {
   if (::stat(ArgPath(c, 0).c_str(), &st) != 0) return SetError(ErrorFromErrno(errno), kFalse);
   StoreAttributeData(c.Arg(2), st);
   return kTrue;
+}
+
+uint64_t GetFileAttributesW(CallContext& c) {
+  struct stat st {};
+  if (::stat(ArgPath(c, 0).c_str(), &st) != 0) return SetError(ErrorFromErrno(errno), INVALID_FILE_ATTRIBUTES);
+  return Attributes(st);
 }
 
 uint64_t SetFileAttributesW(CallContext& c) {
@@ -741,7 +754,7 @@ void RegisterKernel32Files(std::vector<Function>& out) {
   UB_FN(CreateFileW); UB_FN(ReadFile); UB_FN(WriteFile); UB_FN(SetFilePointer); UB_FN(SetFilePointerEx);
   UB_FN(GetFileSizeEx); UB_FN(FlushFileBuffers); UB_FN(SetEndOfFile); UB_FN(GetFileInformationByHandleEx);
   UB_FN(SetFileInformationByHandle); UB_FN(GetOverlappedResult); UB_FN(CancelIoEx);
-  UB_FN(GetFileAttributesExW); UB_FN(SetFileAttributesW); UB_FN(CreateDirectoryW); UB_FN(RemoveDirectoryW);
+  UB_FN(GetFileAttributesExW); UB_FN(GetFileAttributesW); UB_FN(SetFileAttributesW); UB_FN(CreateDirectoryW); UB_FN(RemoveDirectoryW);
   UB_FN(DeleteFileW); UB_FN(MoveFileExW); UB_FN(ReplaceFileW); UB_FN(CopyFileExW);
   UB_FN(DeleteVolumeMountPointW); UB_FN(GetLogicalDrives);
   UB_FN(FindFirstFileExW); UB_FN(FindNextFileW); UB_FN(FindClose);

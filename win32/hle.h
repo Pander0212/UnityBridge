@@ -159,6 +159,8 @@ uint64_t ModuleHandle(const std::string& name);
 // the Android engine passes (e.g. /var/mobile/...) reach the guest as C:\var\mobile\... and map
 // back unchanged. C:\Users\Player (AppData, saves) is redirected to `profileRoot`.
 void SetProfileRoot(std::string hostDirectory);
+// A variable of the guest's environment (GetEnvironmentVariableW), set by the host before the guest runs.
+void SetGuestEnvironment(std::string_view name, std::string_view value);
 std::string HostPath(std::u16string_view windowsPath);
 std::u16string WindowsPath(std::string_view hostPath);
 
@@ -253,7 +255,12 @@ std::vector<std::pair<uintptr_t, uintptr_t>> TlsCallbacks();
 // Fills the standard x64 TEB fields plus ThreadLocalStoragePointer into a caller-provided buffer of
 // at least kTebSize zeroed bytes. `peb` points at a zeroed PEB, `tlsPointer` at the thread's TLS
 // array (from AllocThreadTls, may be 0). gs must be based at `self` for the guest to find it.
-constexpr size_t kTebSize = 0x1000;
+constexpr size_t kTebSize = 0x2000;  // the TLS slots end at 0x1788
+// The calling host thread's guest TEB (gs base), once it has one: TlsAlloc/TlsGetValue/TlsSetValue keep
+// the first 64 slots in it, where guest code may read them directly (M10: Mono's JIT).
+void NoteCurrentTeb(uintptr_t teb);
+// Before that TEB is freed (on its thread): the slots go back to host storage.
+void ForgetCurrentTeb(uintptr_t teb);
 constexpr size_t kTebTlsPointerOffset = 0x58;
 void InitTeb(void* teb, uintptr_t stackBase, uintptr_t stackLimit, uintptr_t self, uintptr_t peb,
              uint32_t pid, uint32_t tid, uintptr_t tlsPointer);

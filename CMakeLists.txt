@@ -43,6 +43,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64
   add_custom_target(ubtest-dll ALL DEPENDS ${UBTEST_DIR}/ubtest.dll)
   add_test(NAME win32-host-test COMMAND win32-host-test ${UBTEST_DIR}/ubtest.dll)
 
+  # M10: a Windows game's own Mono runtime on the host (local game files only; not a test).
+  add_executable(ub-mono-probe tools/mono_probe/main.cpp win32/host_entry_x64.S)
+  target_link_libraries(ub-mono-probe PRIVATE ub_win32)
+  target_include_directories(ub-mono-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
   # The il2cpp bridge (M3): ARM64 thunks for il2cpp_*, here driving native ms_abi functions.
   add_executable(il2cpp-bridge-test tests/host/il2cpp_bridge_test.cpp engine/il2cpp_bridge.cpp)
   target_include_directories(il2cpp-bridge-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

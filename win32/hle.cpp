@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -211,6 +212,12 @@ void Runtime::Dispatch(CallContext& ctx) {
     return;
   }
   ctx.ret = stub->function->handler(ctx);
+  // UB_WIN32_TRACE=1: every import call with its first arguments and result (host debugging).
+  static const bool trace = std::getenv("UB_WIN32_TRACE") != nullptr;
+  if (trace)
+    std::fprintf(stderr, "UB_TRACE %s!%s(%#llx, %#llx, %#llx) -> %#llx\n", stub->dll.c_str(), stub->name.c_str(),
+                 static_cast<unsigned long long>(ctx.Arg(0)), static_cast<unsigned long long>(ctx.Arg(1)),
+                 static_cast<unsigned long long>(ctx.Arg(2)), static_cast<unsigned long long>(ctx.ret));
 }
 
 std::vector<std::string> Runtime::UnimplementedCalls() const {

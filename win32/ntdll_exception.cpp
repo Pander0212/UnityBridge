@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace UnityBridge::Win32 {
 namespace Ntdll {
@@ -228,10 +229,38 @@ void UnwindEx(void* endFrame, void* targetIp, ExceptionRecord* rec, void* retval
   RestoreContext(&context, rec, rootDepth);
 }
 
+// Vectored exception handlers (AddVectoredExceptionHandler), called before the frame-based search.
+// Mono (M10) relies on them: its handler turns access violations in JIT code into managed exceptions.
+std::mutex g_vehMutex;
+std::vector<std::pair<uint64_t, uintptr_t>> g_veh;  // (id, handler), in call order
+uint64_t g_vehNextId = 1;
+
+// Each handler gets EXCEPTION_POINTERS; EXCEPTION_CONTINUE_EXECUTION (-1) resumes at its (possibly
+// changed) context. Returns true when one did.
+bool CallVectoredHandlers(ExceptionRecord* rec, const Context* orig_context) {
+  std::vector<std::pair<uint64_t, uintptr_t>> handlers;
+  {
+    std::scoped_lock lock {g_vehMutex};
+    handlers = g_veh;
+  }
+  for (const auto& [id, fn] : handlers) {
+    (void)id;
+    Context context = *orig_context;
+    struct { ExceptionRecord* rec; Context* ctx; } pointers {rec, &context};
+    const auto r = static_cast<int32_t>(CallGuest(fn, {reinterpret_cast<uint64_t>(&pointers)}));
+    if (r == -1) {
+      RestoreContext(&context, nullptr, -1);
+      return true;
+    }
+  }
+  return false;
+}
+
 // RtlDispatchException: the EHANDLER search over the frame chain. Adapted from Wine's
 // call_seh_handlers. Returns true when a handler resolved the exception (a resume is pending).
 bool DispatchException(ExceptionRecord* rec, Context* orig_context) {
   DispatchScope dispatchScope;  // marks the HLE-call depth to resume at (see t_resumeRootDepth)
+  if (CallVectoredHandlers(rec, orig_context)) return true;
   const bool outerTrace = t_trace;
   t_trace = rec->ExceptionCode == 0xe06d7363 && g_traced < 8;
   if (t_trace) {
@@ -510,6 +539,21 @@ uint64_t SetUnhandledExceptionFilter(CallContext& c) {
 }
 uint64_t UnhandledExceptionFilter(CallContext&) { return 1; /* EXCEPTION_EXECUTE_HANDLER */ }
 
+uint64_t AddVectoredExceptionHandler(CallContext& c) {
+  std::scoped_lock lock {Ntdll::g_vehMutex};
+  const uint64_t id = Ntdll::g_vehNextId++;
+  if (c.Arg(0)) Ntdll::g_veh.insert(Ntdll::g_veh.begin(), {id, static_cast<uintptr_t>(c.Arg(1))});
+  else Ntdll::g_veh.push_back({id, static_cast<uintptr_t>(c.Arg(1))});
+  return id;
+}
+
+uint64_t RemoveVectoredExceptionHandler(CallContext& c) {
+  std::scoped_lock lock {Ntdll::g_vehMutex};
+  for (auto it = Ntdll::g_veh.begin(); it != Ntdll::g_veh.end(); ++it)
+    if (it->first == c.Arg(0)) { Ntdll::g_veh.erase(it); return 1; }
+  return 0;
+}
+
 } // namespace
 
 void RegisterNtdllSeh(std::vector<Function>& out) {
@@ -534,6 +578,10 @@ void RegisterNtdllSeh(std::vector<Function>& out) {
   out.push_back({"kernel32.dll", "RaiseException", &RaiseException});
   out.push_back({"kernel32.dll", "SetUnhandledExceptionFilter", &SetUnhandledExceptionFilter});
   out.push_back({"kernel32.dll", "UnhandledExceptionFilter", &UnhandledExceptionFilter});
+  both("AddVectoredExceptionHandler", &AddVectoredExceptionHandler);
+  both("RemoveVectoredExceptionHandler", &RemoveVectoredExceptionHandler);
+  both("RtlAddVectoredExceptionHandler", &AddVectoredExceptionHandler);
+  both("RtlRemoveVectoredExceptionHandler", &RemoveVectoredExceptionHandler);
   out.push_back({"ntdll.dll", "RtlRaiseException", &RtlRaiseException});
   out.push_back({"ntdll.dll", "NtContinue", &NtContinue});
   out.push_back({"ntdll.dll", "__C_specific_handler", &CSpecificHandler});

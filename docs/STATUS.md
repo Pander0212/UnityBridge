@@ -1839,3 +1839,4 @@ that its host checks are done).
   - Next profiler: per-thread CPU use (thread_basic_info, everything above 2 %). Waits are followed past
     Husk's shims (`tl_*`, `b_*`, `w_*`) to the first engine frame, given as `libunity+offset`, to find what
     is waited for.
+- **IPA run 112** (8cf79c4: per-thread CPU, libunity wait sites) built.

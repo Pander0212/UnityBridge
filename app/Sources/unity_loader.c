@@ -1673,10 +1673,141 @@ static void prof_report(int which, const char *who)
     g_prof_total[which] = 0;
 }
 
+
+// ---- who holds the memory that grows (M8: run 121, ~50 MiB/min in small malloc blocks) ----------
+// libmalloc calls `malloc_logger` (what MallocStackLogging uses) for every allocation and free. One in
+// 16 allocations of 512 bytes or more is noted with the first three return addresses outside libmalloc,
+// and dropped again when it is freed; every 2 minutes the call sites holding the most of these live
+// samples are logged. Nothing in the logger allocates: fixed tables under an unfair lock.
+#include <os/lock.h>
+#include <mach-o/loader.h>
+typedef void (malloc_logger_t)(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t result, uint32_t skip);
+extern malloc_logger_t *malloc_logger;
+#define LEAK_SLOTS (1u << 18)
+#define LEAK_SITES 4096u
+typedef struct { uintptr_t ptr; uint32_t size, site; } leak_slot;
+typedef struct { uintptr_t pc[3]; uint64_t live; uint32_t n; } leak_site;
+static leak_slot *g_leak_slots;
+static leak_site *g_leak_sites;
+static os_unfair_lock g_leak_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic uint32_t g_leak_tick;
+static uintptr_t g_malloc_lo, g_malloc_hi;  /* libsystem_malloc's text, to skip its frames */
+
+static uint32_t leak_site_of(const uintptr_t pc[3])
+{
+    uint32_t h = (uint32_t)((pc[0] >> 2) * 2654435761u ^ (pc[1] >> 2) * 40503u ^ (pc[2] >> 2)) % LEAK_SITES;
+    for (uint32_t probe = 0; probe < LEAK_SITES; probe++, h = (h + 1) % LEAK_SITES) {
+        leak_site *s = &g_leak_sites[h];
+        if (!s->n && !s->pc[0]) { s->pc[0] = pc[0]; s->pc[1] = pc[1]; s->pc[2] = pc[2]; return h; }
+        if (s->pc[0] == pc[0] && s->pc[1] == pc[1] && s->pc[2] == pc[2]) return h;
+    }
+    return UINT32_MAX;
+}
+
+static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t result, uint32_t skip)
+{
+    (void)arg1; (void)skip;
+    const bool alloc = type & 2, dealloc = type & 4;
+    uintptr_t freed = 0, made = 0, size = 0;
+    if (alloc && dealloc) { freed = arg2; made = result; size = arg3; }       /* realloc */
+    else if (alloc) { made = result; size = arg2; }
+    else if (dealloc) { freed = arg2; }
+    if (freed) {
+        uint32_t h = (uint32_t)((freed >> 4) * 2654435761u) % LEAK_SLOTS;
+        os_unfair_lock_lock(&g_leak_lock);
+        for (uint32_t probe = 0; probe < 32; probe++, h = (h + 1) % LEAK_SLOTS) {
+            if (g_leak_slots[h].ptr == freed) {
+                leak_site *st = &g_leak_sites[g_leak_slots[h].site];
+                if (st->live >= g_leak_slots[h].size) st->live -= g_leak_slots[h].size;
+                if (st->n) st->n--;
+                g_leak_slots[h].ptr = 1;  /* a tombstone: probing goes on past it */
+                break;
+            }
+            if (!g_leak_slots[h].ptr) break;
+        }
+        os_unfair_lock_unlock(&g_leak_lock);
+    }
+    if (!made || size < 512 || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 15)) return;
+    uintptr_t pc[3] = {0, 0, 0};
+    int got = 0;
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    for (int depth = 0; depth < 24 && got < 3 && fp && !(fp & 7); depth++) {
+        const uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1] & 0x0000ffffffffffffull;
+        if (ret && (ret < g_malloc_lo || ret >= g_malloc_hi) && ret != (uintptr_t)&leak_logger) pc[got++] = ret;
+        if (next <= fp) break;
+        fp = next;
+    }
+    os_unfair_lock_lock(&g_leak_lock);
+    const uint32_t site = leak_site_of(pc);
+    if (site != UINT32_MAX) {
+        uint32_t h = (uint32_t)((made >> 4) * 2654435761u) % LEAK_SLOTS;
+        for (uint32_t probe = 0; probe < 32; probe++, h = (h + 1) % LEAK_SLOTS) {
+            if (g_leak_slots[h].ptr <= 1) {
+                g_leak_slots[h].ptr = made; g_leak_slots[h].size = (uint32_t)size; g_leak_slots[h].site = site;
+                g_leak_sites[site].live += size; g_leak_sites[site].n++;
+                break;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_leak_lock);
+}
+
+static void leak_start(void)
+{
+    g_leak_slots = calloc(LEAK_SLOTS, sizeof(leak_slot));
+    g_leak_sites = calloc(LEAK_SITES, sizeof(leak_site));
+    if (!g_leak_slots || !g_leak_sites) return;
+    // libsystem_malloc's __TEXT, from its Mach-O header (the shared cache puts other libraries right
+    // after it, so a fixed size would skip their frames too).
+    Dl_info di;
+    if (dladdr((const void *)&malloc, &di) && di.dli_fbase) {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
+        const uint8_t *cmd = (const uint8_t *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            const struct load_command *lc = (const struct load_command *)cmd;
+            if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, "__TEXT")) {
+                g_malloc_lo = (uintptr_t)di.dli_fbase;
+                g_malloc_hi = g_malloc_lo + ((const struct segment_command_64 *)lc)->vmsize;
+                break;
+            }
+            cmd += lc->cmdsize;
+        }
+    }
+    malloc_logger = leak_logger;
+    line("leak finder: sampling allocations of 512 bytes or more (1 in 16)");
+}
+
+static void leak_report(void)
+{
+    if (!g_leak_sites) return;
+    enum { TOP = 8 };
+    leak_site top[TOP];
+    memset(top, 0, sizeof(top));
+    os_unfair_lock_lock(&g_leak_lock);
+    for (uint32_t i = 0; i < LEAK_SITES; i++) {
+        const leak_site *s = &g_leak_sites[i];
+        if (!s->live) continue;
+        int at = -1;
+        for (int k = 0; k < TOP; k++) if (s->live > top[k].live) { at = k; break; }
+        if (at < 0) continue;
+        memmove(&top[at + 1], &top[at], sizeof(top[0]) * (size_t)(TOP - 1 - at));
+        top[at] = *s;
+    }
+    os_unfair_lock_unlock(&g_leak_lock);
+    for (int k = 0; k < TOP && top[k].live; k++) {
+        g_prof_symbols = true;
+        const char *a = prof_where(top[k].pc[0]), *b = prof_where(top[k].pc[1]), *c = prof_where(top[k].pc[2]);
+        g_prof_symbols = false;
+        line("leak finder: ~%llu MiB live (%u samples x16) from %s <- %s <- %s", (unsigned long long)((top[k].live * 16) >> 20),
+             top[k].n, a, b, c);
+    }
+}
+
 static void *profiler(void *arg)
 {
     (void)arg;
     pthread_setname_np("UB profiler");
+    leak_start();
     mach_port_t ports[2] = {0, 0};
     const char *names[2] = {"UnityMain", "UnityGfxDeviceWorker"};
     for (int round = 0;; round++) {  // drop detection for as long as the game runs; full reports for 2 minutes
@@ -1750,7 +1881,7 @@ static void *profiler(void *arg)
         }
         // The memory, every 2 minutes for the whole session (run 119: ended after 20 minutes, the
         // footprint 3.1 GB of ~4.1 GB at one minute): what grows, by VM tag.
-        if (round % 8 == 7) ub_memory_dump("UB_MEM");
+        if (round % 8 == 7) { ub_memory_dump("UB_MEM"); leak_report(); }
         if (round >= 8) {
             memset(g_prof, 0, sizeof(g_prof));
             memset(g_prof_total, 0, sizeof(g_prof_total));

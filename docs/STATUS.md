@@ -1940,3 +1940,12 @@ that its host checks are done).
     to the screen), pops the thread's previous autorelease pool and pushes a new one. This is outside any
     GL call, where a run loop would drain.
 - **IPA run 121** (e8e3baa: autorelease pool on the GL thread) built.
+- **Run 121 on the device (2026-11-29): the autorelease pool did not stop it.** Small malloc blocks (tag 2)
+  still grow: 88 MiB at 1 min -> 157 -> 256 -> 356 -> 438 -> 524 -> 636 -> 765 -> 818 MiB at ~19 min,
+  ~50 MiB/min. The footprint reached 3,972 MiB, and the app ended at ~69,600 frames.
+  - Next: a **leak finder**. The app sets libmalloc's `malloc_logger` (the hook MallocStackLogging uses).
+    One in 16 allocations of 512 bytes or more is noted with the first three return addresses outside
+    libsystem_malloc (its __TEXT bounds from its Mach-O header), and dropped again when freed. Fixed
+    tables, an unfair lock, no allocation in the hook. Every 2 minutes, beside the memory dump, the 8 call
+    sites holding the most live samples are logged (`leak finder: ~N MiB live from A <- B <- C`, with
+    library:symbol or libunity+offset).

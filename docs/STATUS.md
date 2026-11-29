@@ -1864,3 +1864,4 @@ that its host checks are done).
       If ANGLE refuses, an ordinary context is made. The app sets it.
     - **4 cores** for the engine instead of 2 (`UB_NCPU`; the address-space reason is gone with the
       granted extended-virtual-addressing entitlement): more job workers beside UnityMain.
+- **IPA run 114** (937fecc: no-error context, 4 cores) built.

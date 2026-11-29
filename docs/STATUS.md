@@ -1795,3 +1795,4 @@ that its host checks are done).
   - Fix: the engine's `glBlitFramebuffer` (interposed) recognises the framebuffer that is blitted to
     framebuffer 0 as the back buffer. From then on it is drawn with the lower-left origin, like the window.
     The first blits are logged (source, target, rectangles).
+- **IPA run 108** (b01df24: back buffer keeps the lower-left origin) built.

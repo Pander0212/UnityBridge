@@ -64,6 +64,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64
   target_include_directories(il2cpp-intercept-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(il2cpp-intercept-test PRIVATE -Wall -Wextra)
   add_test(NAME il2cpp-intercept-test COMMAND il2cpp-intercept-test)
+
+  add_executable(android-media-test tests/host/android_media_test.cpp engine/android_media.cpp engine/mp4_demux.cpp)
+  target_include_directories(android-media-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(android-media-test PRIVATE -Wall -Wextra)
+  add_test(NAME android-media-test COMMAND android-media-test)
 endif()
 
 # M8: etcpak (scripts/fetch-etcpak.sh into build/etcpak, BSD-3-Clause): ETC2 encoding of desktop textures.

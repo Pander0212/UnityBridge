@@ -2032,3 +2032,46 @@ that its host checks are done).
   - Only 14 quarter-second drops in 25 minutes. In most of them the GL worker waits for a drawable
     (QuartzCore): frames just over 16.7 ms that fall to 30 FPS on the 60 Hz display.
   - The goal for Snapshot! (steady 30+ FPS, no crash) is met on this IPA.
+
+## M9: video (Unity's VideoPlayer under Husk)
+
+- **Why clips failed** (runs 92-128): `VideoPlayer cannot play clip` for every clip (the update teaser at
+  the start, `ShowOverlayImage*` overlays in events, 93 VideoClips in all). There are two reasons:
+  - Husk's libmediandk is all stubs (`media decoding is not provided`). Unity's Android player demuxes
+    through AMediaExtractor and decodes through AMediaCodec.
+  - On GLES, Unity decodes to a SurfaceTexture. It then draws the frame from a GL_TEXTURE_EXTERNAL_OES
+    texture with `Hidden/VideoDecodeAndroid`, a shader the Windows game's data does not have.
+- **The decoder path** (libunity 2022.3.62f3 with its symbol file):
+  - `AndroidVideoMedia<AndroidMediaNDK>`'s constructor sets the path at +0x288. Under Vulkan it is 2
+    (AHardwareBuffer) if supported, else 1 (buffers). Otherwise it is 0 (SurfaceTexture, plus an external
+    texture made on the render thread under a write lock).
+  - Path 1 makes `IsOutputToBufferEnabled` true. Frames then go through `ConvertToYUVPlanar` (I420 when
+    the output's colour format equals `MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar`) and
+    Unity's generic YUV conversion (`Hidden/VideoDecode`, which the game has).
+  - Patch: +0xdf00b4 `b.ne +0x14` (0x540000a1) becomes `b +0x50` (0x14000014), straight to "path = 1".
+    This skips the lock and the external texture, as Unity's own Vulkan branch does.
+  - The Java colour constants Unity compares with (19, 21, 0x7fa30c00, MediaFormat's COLOR_*) are set as
+    statics of Husk's framework classes.
+- **The NDK media API, new** (`engine/android_media.{h,cpp}`, `engine/mp4_demux.{h,cpp}`):
+  - AMediaFormat: a typed key/value store, with getters that convert between number types.
+  - AMediaDataSource: the game's readAt/getSize/close callbacks.
+  - AMediaExtractor reads MP4/QuickTime: moov, stsd (avc1/avc3/hvc1/hev1 with avcC/hvcC, mp4a with esds),
+    stts/ctts/stss/stsc/stsz/stz2/stco/co64, and the edit list's start. Sources:
+    - a path, opened through Husk's open/pread;
+    - a file descriptor range: a plain file through a host dup; one of Husk's virtual APK descriptors
+      is read into memory, because Unity closes the descriptor right away;
+    - the game's callbacks.
+    Samples are given in file order across selected tracks, and seeking handles previous, next and
+    closest sync samples. Audio tracks are not listed yet: the video plays without sound.
+  - AMediaCodec decodes to buffers. The first output is a format change (width, height, stride,
+    slice-height, colour format 19). Frames come out in presentation order (reordered by 4 frames for
+    tracks with B-frames). End of stream and flush follow Android's rules.
+  - The decoder is a backend. On iOS it is `engine/android_media_vt.cpp`, VideoToolbox for H.264 and HEVC
+    (the avcC/hvcC as a sample description extension atom; NV12 out, copied to I420). A new session is made
+    after `kVTInvalidSessionErr` (the app was in the background).
+  - The loader interposes all 57 functions (`tl_ld_interpose`). `scripts/fetch-husk.sh` raises Husk's
+    MAX_INTERPOSE from 8 to 128.
+- **Host test** `android-media-test`: a synthetic MP4 (reordered video plus AAC audio, an edit list,
+  interleaved samples) read through each kind of source, including short callback reads. It checks
+  seeking, the formats, and decoding through a stand-in backend (format change first, presentation
+  order, end of stream, flush). All 6 host tests pass.

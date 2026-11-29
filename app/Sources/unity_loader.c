@@ -398,6 +398,38 @@ static void quality_hook(void)
 
 void ub_il2cpp_set_main_hook(void (*hook)(void));
 
+// ---- video (M9) -------------------------------------------------------------------------------------
+// Unity's Android VideoPlayer (AndroidVideoMedia<AndroidMediaNDK>) picks a decoder path when a clip is
+// made (its constructor, +0xdf00a8): under Vulkan, hardware buffers (2) or plain buffers (1); otherwise
+// a SurfaceTexture (0), whose frames are drawn from a GL_TEXTURE_EXTERNAL_OES texture by the Android-only
+// Hidden/VideoDecodeAndroid shader. The Windows game's data has no such shader (and Husk no
+// SurfaceTexture), so every clip stayed black. The branch at +0xdf00b4 (b.ne past the Vulkan case) becomes
+// a jump to "path = 1": the codec decodes to buffers (engine/android_media: YUV420 planar), which Unity
+// converts like any software decoder's frames (ConvertToYUVPlanar, Hidden/VideoDecode, which the game has).
+#define UB_UNITY_VIDEO_PATH_BRANCH 0xdf00b4u
+
+// The colour formats Unity's buffer path compares a codec's output with, read from Java statics
+// (MediaCodecInfo.CodecCapabilities); Husk's framework classes know no such constants.
+static void video_constants(void)
+{
+    static const struct { const char *cls, *name; int value; } k[] = {
+        {"android/media/MediaCodecInfo$CodecCapabilities", "COLOR_FormatYUV420Planar", 19},
+        {"android/media/MediaCodecInfo$CodecCapabilities", "COLOR_FormatYUV420SemiPlanar", 21},
+        {"android/media/MediaCodecInfo$CodecCapabilities", "COLOR_QCOM_FormatYUV420SemiPlanar", 0x7fa30c00},
+        {"android/media/MediaFormat", "COLOR_RANGE_FULL", 1},
+        {"android/media/MediaFormat", "COLOR_STANDARD_BT709", 1},
+        {"android/media/MediaFormat", "COLOR_STANDARD_BT601_PAL", 2},
+        {"android/media/MediaFormat", "COLOR_STANDARD_BT601_NTSC", 4},
+        {"android/media/MediaFormat", "COLOR_STANDARD_BT2020", 6},
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        jvalue v;
+        v.j = 0;
+        v.i = k[i].value;
+        tl_jni_set_static_field(k[i].cls, k[i].name, "I", v);
+    }
+}
+
 static void patch_uv_starts_at_top(tl_lib *unity)
 {
     g_unity_lib = unity;
@@ -409,6 +441,11 @@ static void patch_uv_starts_at_top(tl_lib *unity)
     const bool swappy_off = patch_unity_insn(unity, UB_UNITY_SWAPPY_CHECK, 0xb50000c8u /* cbnz x8, +0x18 */,
                                              0xd503201fu /* nop */, "Swappy");
     line("Swappy frame pacing: %s", swappy_off ? "off (Unity paces with eglSwapInterval)" : "left as it is");
+    const bool video_buffers = patch_unity_insn(unity, UB_UNITY_VIDEO_PATH_BRANCH, 0x540000a1u /* b.ne +0x14 */,
+                                                0x14000014u /* b +0x50: path = 1 */, "video decoder path");
+    video_constants();
+    line("video: %s", video_buffers ? "decoded to buffers (YUV420 planar), converted by Unity"
+                                    : "left on Unity's SurfaceTexture path (no video)");
 }
 
 static void *ub_dlsym(void *handle, const char *name)
@@ -1370,6 +1407,12 @@ static const tl_jhle g_dialog_hle[] = {
 static int g_ran;
 int ub_unity_probe_ran(void) { return g_ran; }
 
+// engine/android_media.cpp (M9)
+void *ub_android_media_symbol(const char *name);
+const char *ub_android_media_name(int index);
+void ub_android_media_set_guest_io(int (*open)(const char *, int, unsigned), long (*pread)(int, void *, size_t, long),
+                                   int (*close)(int));
+
 static bool interpose(void)
 {
     g_bionic_dlopen = (dlopen_fn)tl_bionic_find("dlopen");
@@ -1387,7 +1430,8 @@ static bool interpose(void)
     // names the Android libraries import (libunity 6000.3 and 2021.3: dlopen, dlsym, mmap, munmap,
     // mprotect, madvise, pthread_create; 2021.3 also sched_getaffinity; libmain: dlopen, dlsym). Neither
     // imports mmap64 or android_dlopen_ext, so those two are left out.
-    enum { kHuskMaxInterpose = 8 };
+    // scripts/fetch-husk.sh raises the limit to 128 (M9: the NDK media API below is interposed as well).
+    enum { kHuskMaxInterpose = 128 };
     int asked = 0;
     tl_ld_interpose("dlopen", (void *)&ub_dlopen), ++asked;
     tl_ld_interpose("dlsym", (void *)&ub_dlsym), ++asked;
@@ -1399,6 +1443,16 @@ static bool interpose(void)
     }
     if (g_bionic_pthread_create) tl_ld_interpose("pthread_create", (void *)&ub_pthread_create), ++asked;
     tl_ld_interpose("sched_getaffinity", (void *)&ub_sched_getaffinity), ++asked;
+    // M9: Android's NDK media API (AMediaExtractor, AMediaCodec, AMediaFormat, AMediaDataSource), which Husk
+    // leaves as stubs, from engine/android_media: Unity's VideoPlayer demuxes and decodes through it. Guest
+    // file descriptors are read through Husk's own open/pread (some are virtual ranges of the APK).
+    ub_android_media_set_guest_io((int (*)(const char *, int, unsigned))tl_bionic_find("open"),
+                                  (long (*)(int, void *, size_t, long))tl_bionic_find("pread64"),
+                                  (int (*)(int))tl_bionic_find("close"));
+    int media = 0;
+    for (const char *name; (name = ub_android_media_name(media)) != NULL; ++media)
+        tl_ld_interpose(name, ub_android_media_symbol(name)), ++asked;
+    line("NDK media API: %d functions from engine/android_media (MP4 demuxing, VideoToolbox decoding)", media);
     if (asked > kHuskMaxInterpose)
         line("WARNING: %d functions interposed, Husk keeps only %d: the last ones are not in effect", asked, kHuskMaxInterpose);
     tl_ld_set_verbosity(1);

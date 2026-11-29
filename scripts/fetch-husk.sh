@@ -54,3 +54,19 @@ if "UnityBridge: TL_EGL_NO_ERROR" not in s:
     open(p, "w").write(s)
     print("Husk patched: TL_EGL_NO_ERROR")
 PY
+
+#  - husk-tl-ld.c, MAX_INTERPOSE: 8 -> 128. UnityBridge interposes the NDK media API (M9: Unity's
+#    VideoPlayer, engine/android_media) beside its eight other functions; Husk drops names past its limit.
+python3 - "$SRC/src/translation-layer-next/husk-tl-ld.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+if "UnityBridge: MAX_INTERPOSE" not in s:
+    old = "#define MAX_INTERPOSE 8\n"
+    new = "#define MAX_INTERPOSE 128 /* UnityBridge: MAX_INTERPOSE was 8; the NDK media API is interposed too */\n"
+    if s.count(old) != 1:
+        sys.exit("husk-tl-ld.c: MAX_INTERPOSE 8 not found once; Husk changed")
+    s = s.replace(old, new)
+    open(p, "w").write(s)
+    print("Husk patched: MAX_INTERPOSE 128")
+PY

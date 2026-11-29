@@ -1902,3 +1902,4 @@ that its host checks are done).
     250 ms, fewer than 8 frames (under ~30 FPS) once the game is up is logged as `drop:` with the top
     entries of UnityMain and the GL worker in that window (at most 40). It runs for the whole session; the
     full reports still stop after 2 minutes.
+- **IPA run 118** (87d85ed: drop detection) built.

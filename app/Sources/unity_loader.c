@@ -1730,8 +1730,15 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
     if (!made || size < 512 || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 15)) return;
     uintptr_t pc[3] = {0, 0, 0};
     int got = 0;
+    // Run 122: a FEX thread's frame chain held garbage (fp 0xffff...ff0) and reading it faulted. Only
+    // frames inside this thread's own stack are followed.
+    static __thread uintptr_t t_stack_lo, t_stack_hi;
+    if (!t_stack_hi) {
+        t_stack_hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        t_stack_lo = t_stack_hi - pthread_get_stacksize_np(pthread_self());
+    }
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    for (int depth = 0; depth < 24 && got < 3 && fp && !(fp & 7); depth++) {
+    for (int depth = 0; depth < 24 && got < 3 && fp >= t_stack_lo && fp + 16 <= t_stack_hi && !(fp & 7); depth++) {
         const uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1] & 0x0000ffffffffffffull;
         if (ret && (ret < g_malloc_lo || ret >= g_malloc_hi) && ret != (uintptr_t)&leak_logger) pc[got++] = ret;
         if (next <= fp) break;

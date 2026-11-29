@@ -2321,3 +2321,4 @@ that its host checks are done).
   - Fix: `il2cpp_thread_current` returns NULL when Mono has no current domain on the thread.
   - Host check with a real second thread: NULL while unattached; after `il2cpp_thread_attach` it is
     current and makes strings.
+- **IPA run 139** (4dae509: il2cpp_thread_current on unattached threads) built.

@@ -1828,3 +1828,14 @@ that its host checks are done).
       `wait<-library:symbol`. The frame chain is read with vm_read_overwrite, so it cannot fault. This shows
       who waits: Unity for its GL worker, the worker for a Metal drawable, Husk's looper, or something else.
 - **IPA run 111** (321665a: front face, wait profiler) built.
+- **Run 111 on the device (2026-11-29): the models are solid** (front-face fix works). Shadows are buggy;
+  that comes after the speed.
+  - Profile with callers:
+    - UnityMain waits 60-75 % in `tl_linux_syscall`, which is Husk's raw Linux syscalls (futex: Unity's
+      semaphores). Then come libunity 10-14 % and the game's x86 code 5-9 %.
+    - The GL worker waits 48-79 % in `b_cond_wait`, i.e. for commands from UnityMain.
+    - So UnityMain waits for some other thread. Husk's futex (per-address waiters, own cond each) looks
+      right.
+  - Next profiler: per-thread CPU use (thread_basic_info, everything above 2 %). Waits are followed past
+    Husk's shims (`tl_*`, `b_*`, `w_*`) to the first engine frame, given as `libunity+offset`, to find what
+    is waited for.

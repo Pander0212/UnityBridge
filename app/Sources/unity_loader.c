@@ -1495,7 +1495,12 @@ static const char *prof_where(uint64_t pc)
     Dl_info di;
     if (lib) {
         const char *slash = strrchr(lib, '/');
-        snprintf(buf, sizeof(buf), "%s%s%.50s", slash ? slash + 1 : lib, g_prof_symbols && sym ? ":" : "", g_prof_symbols && sym ? sym : "");
+        const char *base = slash ? slash + 1 : lib;
+        tl_lib *l = g_prof_symbols ? tl_ld_find_lib(base) : NULL;
+        if (l && !strcmp(base, "libunity.so"))  /* stripped: the offset, to look up in the disassembly */
+            snprintf(buf, sizeof(buf), "libunity+%#lx", (unsigned long)(pc - (uint64_t)(uintptr_t)tl_ld_lib_base(l)));
+        else
+            snprintf(buf, sizeof(buf), "%s%s%.50s", base, g_prof_symbols && sym ? ":" : "", g_prof_symbols && sym ? sym : "");
     } else if (dladdr((const void *)pc, &di) && di.dli_fname) {
         const char *slash = strrchr(di.dli_fname, '/');
         const char *base = slash ? slash + 1 : di.dli_fname;
@@ -1581,8 +1586,9 @@ static void *profiler(void *arg)
                     uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st), lr = (uint64_t)arm_thread_state64_get_lr(st);
                     g_prof_symbols = true;
                     const char *caller = prof_where(lr & 0x0000ffffffffffffull);
-                    for (int depth = 0; depth < 12 && (!strncmp(caller, "libsystem_", 10) || !strncmp(caller, "libdispatch", 11) ||
-                                                       !strncmp(caller, "libc++", 6)); depth++) {
+                    for (int depth = 0; depth < 16 && (!strncmp(caller, "libsystem_", 10) || !strncmp(caller, "libdispatch", 11) ||
+                                                       !strncmp(caller, "libc++", 6) || !strncmp(caller, "app:tl_", 7) ||
+                                                       !strncmp(caller, "app:b_", 6) || !strncmp(caller, "app:w_", 6)); depth++) {
                         uint64_t frame[2] = {0, 0};
                         vm_size_t got = 0;
                         if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(frame), (vm_address_t)frame, &got) != KERN_SUCCESS)
@@ -1599,6 +1605,34 @@ static void *profiler(void *arg)
             }
         }
         line("profile: %lu frames presented so far", tl_egl_frames_presented());
+        // Which threads work: each thread's CPU use now (thread_basic_info.cpu_usage, of TH_USAGE_SCALE),
+        // the busiest ones.
+        {
+            thread_act_array_t list;
+            mach_msg_type_number_t count = 0;
+            if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
+                struct { char name[32]; int usage; } busy[64];
+                int nb = 0;
+                for (mach_msg_type_number_t i = 0; i < count; i++) {
+                    thread_basic_info_data_t info;
+                    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+                    if (thread_info(list[i], THREAD_BASIC_INFO, (thread_info_t)&info, &n) == KERN_SUCCESS && info.cpu_usage > 20 && nb < 64) {
+                        busy[nb].name[0] = 0;
+                        pthread_t pt = pthread_from_mach_thread_np(list[i]);
+                        if (pt) pthread_getname_np(pt, busy[nb].name, sizeof(busy[nb].name));
+                        if (!busy[nb].name[0]) snprintf(busy[nb].name, sizeof(busy[nb].name), "thread %u", i);
+                        busy[nb++].usage = info.cpu_usage;
+                    }
+                    mach_port_deallocate(mach_task_self(), list[i]);
+                }
+                vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(list[0]));
+                char out[900];
+                size_t k = 0;
+                for (int i = 0; i < nb && k + 60 < sizeof(out); i++)
+                    k += (size_t)snprintf(out + k, sizeof(out) - k, "%s%s %d%%", i ? ", " : "", busy[i].name, busy[i].usage * 100 / TH_USAGE_SCALE);
+                line("profile threads using CPU (%u threads): %s", count, nb ? out : "none above 2%");
+            }
+        }
         prof_report(0, "UnityMain");
         prof_report(1, "GL worker");
     }

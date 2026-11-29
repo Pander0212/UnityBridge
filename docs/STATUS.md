@@ -1881,3 +1881,4 @@ that its host checks are done).
 - **Run 115 (2026-11-29): crash at start-up**, twice. The log ends just after the engine opens the il2cpp
   bridge, with no fault report. The quality hook ran on UnityMain's first il2cpp call, long before Unity
   had its quality settings. Fix: the hook does nothing until 300 frames have been drawn.
+- **IPA run 116** (1b7f622: quality hook after 300 frames) built.

@@ -1827,3 +1827,4 @@ that its host checks are done).
     - **Profiler**: a sample in the system libraries is attributed to the first caller outside them, as
       `wait<-library:symbol`. The frame chain is read with vm_read_overwrite, so it cannot fault. This shows
       who waits: Unity for its GL worker, the worker for a Metal drawable, Husk's looper, or something else.
+- **IPA run 111** (321665a: front face, wait profiler) built.

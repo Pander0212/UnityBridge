@@ -293,28 +293,43 @@ static void w_glBindFramebuffer(unsigned target, unsigned fb)
     apply_clip_origin();
 }
 
-// The flag's store in libunity, rewritten to store 0. Only when the instruction is the one expected
-// (this exact libunity build); else nothing changes.
-static void patch_uv_starts_at_top(tl_lib *unity)
+// One instruction of libunity rewritten, only when it is the one expected (this exact libunity build);
+// else nothing changes. Written through Husk's writable view of the code, or with mprotect.
+static bool patch_unity_insn(tl_lib *unity, uint32_t offset, uint32_t want, uint32_t patched, const char *what)
 {
-    if (!unity) return;
-    uint32_t *at = (uint32_t *)((uint8_t *)tl_ld_lib_base(unity) + UB_UNITY_UVTOP_STORE);
-    const uint32_t want = 0x52800029u;  /* mov w9, #1 */
-    if (*at != want) { line("D3D conventions: libunity+%#x holds %#x, not mov w9,#1: left as it is", UB_UNITY_UVTOP_STORE, *at); return; }
-    const uint32_t patched = 0x52800009u;  /* mov w9, #0 */
+    if (!unity) return false;
+    uint32_t *at = (uint32_t *)((uint8_t *)tl_ld_lib_base(unity) + offset);
+    if (*at != want) { line("%s: libunity+%#x holds %#x, not %#x: left as it is", what, offset, *at, want); return false; }
     if (tl_xmem_contains(at) && tl_xmem_is_rx(at)) {
         *(volatile uint32_t *)((uint8_t *)at + tl_xmem_delta()) = patched;
         tl_xmem_flush(at, 4);
     } else {
         const uintptr_t page = (uintptr_t)at & ~(uintptr_t)16383;
-        if (mprotect((void *)page, 16384, PROT_READ | PROT_WRITE) != 0) { line("D3D conventions: cannot write libunity's code (errno %d)", errno); return; }
+        if (mprotect((void *)page, 16384, PROT_READ | PROT_WRITE) != 0) { line("%s: cannot write libunity's code (errno %d)", what, errno); return false; }
         *at = patched;
         mprotect((void *)page, 16384, PROT_READ | PROT_EXEC);
         __builtin___clear_cache((char *)at, (char *)at + 4);
     }
-    g_d3d_conventions = *at == patched;
+    return *at == patched;
+}
+
+// Run 112: about 6 FPS with every thread mostly idle (UnityMain 20-34 % CPU, the GL worker 11-38 %,
+// nothing else). Unity's Android frame pacing, Swappy, paces frames by Android's display timing
+// (presentation timestamps, refresh periods from SwappyDisplayManager), which here are stand-ins. Swappy
+// is switched off the way Unity does when it is not under an Activity: the check at +0x9cfd0c
+// (cbnz x8 past the "Swappy is disabled when not running under Activity" branch) becomes a nop, so the
+// flag at +0x187f274 is set. Unity then paces with eglSwapInterval.
+#define UB_UNITY_SWAPPY_CHECK 0x9cfd0cu
+
+static void patch_uv_starts_at_top(tl_lib *unity)
+{
+    g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE, 0x52800029u /* mov w9, #1 */,
+                                         0x52800009u /* mov w9, #0 */, "D3D conventions");
     line("D3D conventions: %s (GraphicsCaps.usesOpenGLTextureCoords = 0, render targets drawn upper-left)",
-         g_d3d_conventions ? "on" : "patch did not take");
+         g_d3d_conventions ? "on" : "off");
+    const bool swappy_off = patch_unity_insn(unity, UB_UNITY_SWAPPY_CHECK, 0xb50000c8u /* cbnz x8, +0x18 */,
+                                             0xd503201fu /* nop */, "Swappy");
+    line("Swappy frame pacing: %s", swappy_off ? "off (Unity paces with eglSwapInterval)" : "left as it is");
 }
 
 static void *ub_dlsym(void *handle, const char *name)
@@ -1588,7 +1603,8 @@ static void *profiler(void *arg)
                     const char *caller = prof_where(lr & 0x0000ffffffffffffull);
                     for (int depth = 0; depth < 16 && (!strncmp(caller, "libsystem_", 10) || !strncmp(caller, "libdispatch", 11) ||
                                                        !strncmp(caller, "libc++", 6) || !strncmp(caller, "app:tl_", 7) ||
-                                                       !strncmp(caller, "app:b_", 6) || !strncmp(caller, "app:w_", 6)); depth++) {
+                                                       !strncmp(caller, "app:b_", 6) || !strncmp(caller, "app:w_", 6) ||
+                                                       !strncmp(caller, "app:bionic_", 11) || !strcmp(caller, "UnityBridgeProbe")); depth++) {
                         uint64_t frame[2] = {0, 0};
                         vm_size_t got = 0;
                         if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(frame), (vm_address_t)frame, &got) != KERN_SUCCESS)

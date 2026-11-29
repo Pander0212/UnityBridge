@@ -1840,3 +1840,13 @@ that its host checks are done).
     Husk's shims (`tl_*`, `b_*`, `w_*`) to the first engine frame, given as `libunity+offset`, to find what
     is waited for.
 - **IPA run 112** (8cf79c4: per-thread CPU, libunity wait sites) built.
+- **Run 112 (2026-11-29): no thread is busy.** CPU use per thread: UnityMain 19-34 %, the GL worker 11-38 %,
+  everything else under 5 % once loading is done (at the start Loading.PreloadManager 78 %, Job.Worker 0
+  35 %). About 6.6 FPS, so the frames wait for a clock, not for work.
+  - Unity's Android frame pacing, **Swappy** (Android Game SDK, in libunity), is active. A
+  `SwappyChoreographer` thread exists. Swappy paces by Android's display timing (presentation timestamps,
+  refresh periods from `SwappyDisplayManager`), which Husk only stubs.
+  - Fix: Swappy is switched off the way Unity does it outside an Activity. At libunity+0x9cfd0c, `cbnz x8`
+    (past "Swappy is disabled when not running under Activity") becomes a nop. The flag at +0x187f274 is
+    then set, and Unity paces with eglSwapInterval. Patched through the same checked helper as the UV flag.
+  - Profiler: waits are also followed past `bionic_*` and unnamed app frames, to the libunity offset.

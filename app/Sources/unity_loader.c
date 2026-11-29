@@ -224,6 +224,7 @@ static const unsigned char *w_glGetString(unsigned name)
 // bound for drawing, clip control puts the origin at the upper left (EXT_clip_control). A
 // RenderTexture's rows then come out as on D3D, and the screen (framebuffer 0) stays as it is.
 #define UB_UNITY_UVTOP_STORE 0xf5d9c4u  /* libunity 2022.3.62f3: mov w9, #1 before strb w9, [x27, #0xe0] */
+#define UB_UNITY_UVTOP_STORE_2019_2 0x76f93cu  /* libunity 2019.2.15f1: orr w8, wzr, #1 before strb w8, [x19, #0xdc] */
 static bool g_d3d_conventions;
 static void (*r_glBindFramebuffer)(unsigned, unsigned);
 static void (*p_glClipControl)(unsigned, unsigned);
@@ -434,9 +435,16 @@ static void video_constants(void)
 static void patch_uv_starts_at_top(tl_lib *unity)
 {
     g_unity_lib = unity;
-    ub_il2cpp_set_main_hook(quality_hook);
     g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE, 0x52800029u /* mov w9, #1 */,
                                          0x52800009u /* mov w9, #0 */, "D3D conventions");
+    // The quality hook reads libunity 2022.3.62f3's icall table at fixed offsets: only for that build
+    // (which the D3D-conventions instruction identifies). M10: other versions (2019.2) are left alone.
+    if (g_d3d_conventions) ub_il2cpp_set_main_hook(quality_hook);
+    // M10: libunity 2019.2.15f1 (gles::InitCaps at +0x76f390) stores the same flag at caps+0xdc:
+    // orr w8, wzr, #1 at +0x76f93c before strb w8, [x19, #0xdc].
+    else g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE_2019_2, 0x320003e8u /* orr w8, wzr, #1 */,
+                                              0x52800008u /* mov w8, #0 */, "D3D conventions (2019.2)");
+    else line("quality hook: not this libunity build (2022.3.62f3 only); settings left as the game makes them");
     line("D3D conventions: %s (GraphicsCaps.usesOpenGLTextureCoords = 0, render targets drawn upper-left)",
          g_d3d_conventions ? "on" : "off");
     const bool swappy_off = patch_unity_insn(unity, UB_UNITY_SWAPPY_CHECK, 0xb50000c8u /* cbnz x8, +0x18 */,

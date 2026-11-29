@@ -109,7 +109,10 @@ constexpr DWORD PAGE_NOACCESS = 0x01, PAGE_READONLY = 0x02, PAGE_READWRITE = 0x0
 struct Reservation {
   size_t size;
   DWORD protect;
+  bool executable = false;  // committed or protected PAGE_EXECUTE* at some point (M10: Mono's JIT code)
 };
+
+bool IsExecutable(DWORD protect) { return (protect & 0xf0) != 0; }  // PAGE_EXECUTE, _READ, _READWRITE, _WRITECOPY
 std::mutex g_vmMutex;
 std::map<uintptr_t, Reservation> g_reservations;  // by base
 
@@ -149,7 +152,9 @@ uint64_t VirtualAlloc(CallContext& c) {
     // and the answer is the 4 KiB page, as Windows gives it. Rounding only the start down, with the
     // length taken from the original address, left the end of the range inaccessible: Boehm GC's heap
     // growth (GC_remap) zeroed a block whose last pages were still PROT_NONE (run 92).
-    if (FindReservation(address) == g_reservations.end()) return SetError(ERROR_INVALID_PARAMETER, 0);
+    const auto reservation = FindReservation(address);
+    if (reservation == g_reservations.end()) return SetError(ERROR_INVALID_PARAMETER, 0);
+    if (IsExecutable(protect)) reservation->second.executable = true;
     const uintptr_t start = address & ~(pageSize - 1);
     const uintptr_t end = (address + c.Arg(1) + pageSize - 1) & ~(pageSize - 1);
     if (mprotect(reinterpret_cast<void*>(start), end - start, HostProtection(protect)) != 0)
@@ -164,7 +169,7 @@ uint64_t VirtualAlloc(CallContext& c) {
     munmap(p, size);
     return SetError(ERROR_INVALID_PARAMETER, 0);  // Windows fails when the requested range is taken
   }
-  g_reservations[reinterpret_cast<uintptr_t>(p)] = {size, protect};
+  g_reservations[reinterpret_cast<uintptr_t>(p)] = {size, protect, (type & MEM_COMMIT) != 0 && IsExecutable(protect)};
   if (size >= (64u << 20))  // the big ones, to see who holds the address space
     std::fprintf(stderr, "UB_WIN32 VirtualAlloc(%s) %zu MiB at %p\n", (type & MEM_COMMIT) ? "reserve+commit" : "reserve",
                  size >> 20, p);
@@ -209,7 +214,10 @@ uint64_t VirtualProtect(CallContext& c) {
   DWORD old = PAGE_READWRITE;
   {
     std::scoped_lock lock {g_vmMutex};
-    if (auto it = FindReservation(address); it != g_reservations.end()) old = it->second.protect;
+    if (auto it = FindReservation(address); it != g_reservations.end()) {
+      old = it->second.protect;
+      if (IsExecutable(protect)) it->second.executable = true;
+    }
   }
   // Image pages (the loaded DLL) are not in g_reservations; they report PAGE_EXECUTE_READWRITE.
   if (mprotect(reinterpret_cast<void*>(start), span, HostProtection(protect)) != 0) return SetError(ERROR_INVALID_PARAMETER, kFalse);
@@ -898,6 +906,13 @@ void ForgetCurrentTeb(uintptr_t teb) {
   if (t_teb == nullptr || reinterpret_cast<uintptr_t>(t_teb) != teb) return;
   std::memcpy(t_tls, t_teb + kTebTlsSlots, 64 * sizeof(uint64_t));
   t_teb = nullptr;
+}
+
+std::optional<std::pair<uintptr_t, size_t>> ExecutableAllocation(uintptr_t address) {
+  std::scoped_lock lock {g_vmMutex};
+  const auto it = FindReservation(address);
+  if (it == g_reservations.end() || !it->second.executable) return std::nullopt;
+  return std::make_pair(it->first, it->second.size);
 }
 
 void SetGuestEnvironment(std::string_view name, std::string_view value) {

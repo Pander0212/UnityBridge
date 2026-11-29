@@ -41,8 +41,13 @@ struct Config {
 // Binds the layer to the loaded Mono DLL. False if an export it needs is missing (logged).
 bool Init(ExportLookup lookup, GuestCall caller, MakeGuestCallback callbacks, Config config);
 
+// Guest-callable stubs for host callbacks through the mini Win32's runtime (at most 16).
+MakeGuestCallback CallbacksFrom(void* win32Runtime);
+
 // The native il2cpp_* function for `name`, or nullptr if the layer has none.
 void* Symbol(std::string_view name);
+// True once Init bound the layer: libunity's il2cpp_* names then resolve here (ub_il2cpp_symbol).
+bool Active();
 
 // An icall libunity registered (il2cpp_add_internal_call), by name, or nullptr.
 void* RegisteredIcall(std::string_view name);

@@ -2263,3 +2263,28 @@ that its host checks are done).
     fragment entries, and the tables.
   - All 6 host tests pass. Next: device integration of Mono mode (loader, the Mono DLL under FEX,
     Unity 2019.2's player).
+- **M10g (2026-11-29): Mono mode on the device (first build).**
+  - **App:** with no `Game/GameAssembly.dll` but `Game/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll`,
+    the probe loads that. The Unity player folder is `Documents/Unity-<version>` when it exists (the
+    version from the globalgamemanagers header, e.g. `Unity-2019.2.15f1`), else `Unity`. Snapshot!'s
+    2022.3 player and a 2019.2 player can stay side by side.
+  - **Probe (`ub_il2cpp_probe_run`):** a Mono DLL is loaded and registered like GameAssembly (DllMain
+    under FEX). Then:
+    - `MONO_DEBUG=explicit-null-checks`;
+    - `IcallBridge::Init`;
+    - `MonoIl2cpp::Init` with `BridgeCall`, the runtime's callback stubs (`MonoIl2cpp::CallbacksFrom`) and
+      the paths (Managed and MonoBleedingEdge as Windows paths);
+    - `ub_il2cpp_symbol` answers from the layer once it is active.
+  - **FEX and JIT code:** the mini Win32 notes VirtualAlloc reservations made executable
+    (`Win32::ExecutableAllocation`). `QueryExecutableRange` reports them, so FEX translates the code
+    Mono's JIT writes. Self-modifying code is not tracked. Mono patches only call sites, whose stale
+    translations keep going through its trampolines: correct, if slower.
+  - **PlayerPrefs:** the native PlayerPrefs replace the icalls in Mono mode too, with strings made by
+    the layer (`PlayerPrefs::SetStringMaker`).
+  - **libunity 2019.2.15f1:**
+    - the D3D-conventions flag (GraphicsCaps.usesOpenGLTextureCoords) is stored at caps+0xdc in
+      `gles::InitCaps`: +0x76f93c `orr w8, wzr, #1` becomes `mov w8, #0`;
+    - the quality hook (2022.3.62f3 icall-table offsets) is installed only for that build;
+    - the other 2022.3 patches (Swappy, video path) check their bytes and leave 2019.2 alone.
+  - **Unity 2019.2.15f1 player for the user:** classes.dex, libmain.so, libunity.so and unity default
+    resources from Unity's download (il2cpp arm64). It stays local, never in the repository.

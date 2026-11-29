@@ -15,6 +15,7 @@
 //  - hardware-fault reports for the thread that runs Android code (MachFault).
 #include "core/ios/ios_jit_allocator.h"
 #include "engine/il2cpp_bridge.h"
+#include "engine/mono_il2cpp.h"
 #include "engine/il2cpp_intercept.h"
 #include "engine/mach_fault.h"
 #include "win32/hle.h"
@@ -158,8 +159,11 @@ extern "C" __attribute__((visibility("default"), used)) HuskDualMapping* husk_io
 }
 
 // dlsym(libil2cpp.so, name) for libunity: the bridge to GameAssembly.dll.
+// M10: for a Mono game, the il2cpp-over-Mono layer.
 extern "C" void* ub_il2cpp_symbol(const char* name) {
-  return name ? UnityBridge::Il2cppBridge::Symbol(name) : nullptr;
+  if (!name) return nullptr;
+  if (UnityBridge::MonoIl2cpp::Active()) return UnityBridge::MonoIl2cpp::Symbol(name);
+  return UnityBridge::Il2cppBridge::Symbol(name);
 }
 
 // The process's memory state in the log (footprint, what iOS still grants, address space).

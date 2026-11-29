@@ -4,7 +4,10 @@
 
 #include "engine/icall_bridge.h"
 #include "engine/il2cpp_intercept.h"
+#include "engine/player_prefs.h"
+#include "win32/hle.h"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -487,6 +490,8 @@ std::vector<std::pair<std::string, void*>> g_pendingIcalls;
 struct IcallStats { size_t registered = 0, absent = 0, failed = 0; } g_icallStats;
 
 void RegisterIcallThunk(const char* name, void* fn) {
+  // Unity's JNI PlayerPrefs leak under Husk (M8): the native ones take their place here too.
+  if (void* native = PlayerPrefs::Replacement(name)) fn = native;
   std::string error;
   const auto sig = Il2cppIntercept::DeriveSignature(name, &error);
   if (!sig) {
@@ -740,7 +745,27 @@ const Entry kEntries[] = {
 };
 #undef E
 
+// Host callbacks behind Win32 stubs: a plain Handler cannot carry a pointer, so a fixed set of them each
+// forwards to its own slot.
+HostCallback g_slots[16];
+std::atomic<int> g_usedSlots {0};
+template <int N> uint64_t Slot(Win32::CallContext& c) { return g_slots[N](c.Arg(0), c.Arg(1), c.Arg(2), c.Arg(3)); }
+const Win32::Handler kSlots[16] = {Slot<0>, Slot<1>, Slot<2>, Slot<3>, Slot<4>, Slot<5>, Slot<6>, Slot<7>,
+                                   Slot<8>, Slot<9>, Slot<10>, Slot<11>, Slot<12>, Slot<13>, Slot<14>, Slot<15>};
+
 } // namespace
+
+MakeGuestCallback CallbacksFrom(void* win32Runtime) {
+  auto* runtime = static_cast<Win32::Runtime*>(win32Runtime);
+  return [runtime](HostCallback cb, const char* name) -> uintptr_t {
+    const int i = g_usedSlots.fetch_add(1);
+    if (i >= 16 || !runtime) return 0;
+    g_slots[i] = cb;
+    return runtime->BindCallback(kSlots[i], name ? name : "callback").value_or(0);
+  };
+}
+
+bool Active() { return g_call != nullptr; }
 
 bool Init(ExportLookup lookup, GuestCall caller, MakeGuestCallback callbacks, Config config) {
   g_lookup = std::move(lookup);
@@ -750,6 +775,7 @@ bool Init(ExportLookup lookup, GuestCall caller, MakeGuestCallback callbacks, Co
   // InternalCall signatures are read through this layer's own il2cpp API.
   Il2cppIntercept::Init([](std::string_view n) { return Symbol(n); }, [](std::string_view n) { return Symbol(n); }, true);
   if (!g_icallRegistrar) g_icallRegistrar = &RegisterIcallThunk;
+  PlayerPrefs::SetStringMaker(Symbol("il2cpp_string_new_utf16"));
   if (const auto raiser = g_lookup("mono_raise_exception")) IcallBridge::SetExceptionRaiser(*raiser);
   const char* required[] = {"mono_jit_init_version", "mono_domain_assembly_open", "mono_runtime_invoke", "mono_class_get_userdata_offset"};
   bool ok = true;

@@ -55,9 +55,12 @@ std::string FromManaged(const void* str) {
 }
 
 // A managed string from UTF-8, made by il2cpp itself (il2cpp_string_new_utf16 through the bridge).
+void* g_stringMaker = nullptr;
+
 void* ToManaged(const std::string& s) {
   using NewUtf16 = void* (*)(const uint16_t*, int32_t);
-  static auto* make = reinterpret_cast<NewUtf16>(Il2cppBridge::Symbol("il2cpp_string_new_utf16"));
+  static auto* bridged = reinterpret_cast<NewUtf16>(Il2cppBridge::Symbol("il2cpp_string_new_utf16"));
+  auto* make = g_stringMaker ? reinterpret_cast<NewUtf16>(g_stringMaker) : bridged;
   if (make == nullptr) return nullptr;
   std::u16string u;
   for (size_t k = 0; k < s.size();) {
@@ -241,6 +244,8 @@ void Save() {
 }
 
 } // namespace
+
+void SetStringMaker(void* stringNewUtf16) { g_stringMaker = stringNewUtf16; }
 
 void SetFile(std::string path) {
   std::scoped_lock lock {g_mutex};

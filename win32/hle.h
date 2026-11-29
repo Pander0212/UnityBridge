@@ -161,6 +161,9 @@ uint64_t ModuleHandle(const std::string& name);
 void SetProfileRoot(std::string hostDirectory);
 // A variable of the guest's environment (GetEnvironmentVariableW), set by the host before the guest runs.
 void SetGuestEnvironment(std::string_view name, std::string_view value);
+// The VirtualAlloc reservation containing `address` if the guest ever made it executable (committed or
+// protected it PAGE_EXECUTE*): [base, base + size). M10: code Mono's JIT writes, which FEX may run.
+std::optional<std::pair<uintptr_t, size_t>> ExecutableAllocation(uintptr_t address);
 std::string HostPath(std::u16string_view windowsPath);
 std::u16string WindowsPath(std::string_view hostPath);
 

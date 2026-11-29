@@ -21,4 +21,8 @@ void SetFile(std::string path);
 // one of PlayerPrefs' icalls.
 void* Replacement(std::string_view name);
 
+// How managed strings are made (il2cpp_string_new_utf16). Default: the il2cpp bridge's; Mono mode (M10)
+// sets the il2cpp-over-Mono layer's.
+void SetStringMaker(void* stringNewUtf16);
+
 } // namespace UnityBridge::PlayerPrefs

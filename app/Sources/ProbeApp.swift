@@ -259,6 +259,17 @@ struct ProbeView: View {
         }
     }
 
+    /// The Unity version a game was built with, from its globalgamemanagers header (M10).
+    private func unityVersion(of gameData: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: gameData.appendingPathComponent("globalgamemanagers")),
+              let head = try? handle.read(upToCount: 96), head.count >= 64 else { return nil }
+        let bytes = [UInt8](head)
+        let format = Int(bytes[8]) << 24 | Int(bytes[9]) << 16 | Int(bytes[10]) << 8 | Int(bytes[11])
+        let start = format >= 22 ? 48 : 20
+        guard start < bytes.count, let end = bytes[start...].firstIndex(of: 0) else { return nil }
+        return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+
     /// First real IL2CPP probe: loads Fellworld's own GameAssembly.dll and calls il2cpp_init.
     /// The user places GameAssembly.dll and the game's *_Data folder in
     /// Files › On My iPhone › UB Probe › Game. No game file ships in the app.
@@ -268,7 +279,12 @@ struct ProbeView: View {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let gameDir = docs.appendingPathComponent("Game", isDirectory: true)
         try? FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
-        let dll = gameDir.appendingPathComponent("GameAssembly.dll")
+        var dll = gameDir.appendingPathComponent("GameAssembly.dll")
+        // M10: a Mono game has no GameAssembly.dll; its own Mono runtime takes its place.
+        let monoDll = gameDir.appendingPathComponent("MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll")
+        if !FileManager.default.fileExists(atPath: dll.path) && FileManager.default.fileExists(atPath: monoDll.path) {
+            dll = monoDll
+        }
         guard FileManager.default.fileExists(atPath: dll.path) else {
             report = """
             GameAssembly.dll not found.
@@ -302,7 +318,16 @@ struct ProbeView: View {
         try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
         // M3d: Unity's Android engine (libmain.so, libunity.so from Unity's Android player, supplied by
         // the user like the game files) under Husk's runtime, once il2cpp is up.
-        let unityDir = docs.appendingPathComponent("Unity", isDirectory: true)
+        // M10: Unity's player for the game's version, if the user keeps several: Unity-<version>
+        // (e.g. Unity-2019.2.15f1), else Unity.
+        var unityDir = docs.appendingPathComponent("Unity", isDirectory: true)
+        if let version = unityVersion(of: gameData) {
+            let versioned = docs.appendingPathComponent("Unity-\(version)", isDirectory: true)
+            if FileManager.default.fileExists(atPath: versioned.appendingPathComponent("libunity.so").path) {
+                unityDir = versioned
+            }
+            ProbeLog.write("game: Unity \(version)\(dll.lastPathComponent.hasPrefix("mono") ? ", Mono" : ""); player folder \(unityDir.lastPathComponent)")
+        }
         try? FileManager.default.createDirectory(at: unityDir, withIntermediateDirectories: true)
         let unityData = docs.appendingPathComponent("UnityAppData", isDirectory: true)
         let haveUnity = FileManager.default.fileExists(atPath: unityDir.appendingPathComponent("libunity.so").path)

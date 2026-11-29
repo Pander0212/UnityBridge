@@ -20,6 +20,7 @@
 #include "engine/il2cpp_bridge.h"
 #include "engine/il2cpp_intercept.h"
 #include "engine/mach_fault.h"
+#include "engine/mono_il2cpp.h"
 #include "loader/pe_image.h"
 #include "win32/hle.h"
 
@@ -142,6 +143,9 @@ public:
     for (const auto& range : executable) {
       if (address >= range.Begin && address < range.Begin + range.Size) return range;
     }
+    // M10: code a guest JIT wrote into memory it allocated executable (Mono).
+    if (const auto jit = Win32::ExecutableAllocation(address))
+      return Core::GuestExecutionRange {jit->first, jit->second, true, true};
     return std::nullopt;
   }
 };
@@ -918,7 +922,11 @@ extern "C" int ub_il2cpp_probe_run(const char* dllPath, const char* dataDir, con
     std::snprintf(out, capacity, "%s", report.text.c_str());
     return status;
   };
-  report.Line("UnityBridge IL2CPP probe: GameAssembly.dll under FEXCore");
+  // M10: a Mono game passes its Mono runtime (MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll) instead of
+  // GameAssembly.dll; engine/mono_il2cpp then answers libunity's il2cpp_* calls from it.
+  const bool mono = dllPath && std::strstr(dllPath, "mono-2.0") != nullptr;
+  const char* const dllName = mono ? "mono-2.0-bdwgc.dll" : "GameAssembly.dll";
+  report.Line("UnityBridge IL2CPP probe: %s under FEXCore%s", dllName, mono ? " (a Mono game)" : "");
   // il2cpp_init can run once per process, and the runtime it starts lives until the app exits. The
   // ubtest runner shares the mini Win32 (modules, TLS and unwind registries, thread runner) and starts
   // an engine of its own, so the two never run in the same process.
@@ -939,7 +947,7 @@ extern "C" int ub_il2cpp_probe_run(const char* dllPath, const char* dataDir, con
     report.Line("Put GameAssembly.dll in the folder shown in the app and try again.");
     return finish(2);
   }
-  report.Line("GameAssembly.dll: %zu bytes", file.size());
+  report.Line("%s: %zu bytes", dllName, file.size());
   Win32::SetProfileRoot(profileDir);
 
   static HostMemory stubs(64 * kPage);  // GameAssembly imports ~206 functions, each one small stub
@@ -960,8 +968,8 @@ extern "C" int ub_il2cpp_probe_run(const char* dllPath, const char* dataDir, con
   for (const auto& imp : loaded.unresolved) report.Line("  unresolved import: %s!%s", imp.dll.c_str(), imp.Symbol().c_str());
 
   Win32::Module module;
-  module.name = "gameassembly.dll";
-  module.path = u"C:\\Game\\GameAssembly.dll";
+  module.name = mono ? "mono-2.0-bdwgc.dll" : "gameassembly.dll";
+  module.path = mono ? u"C:\\Game\\MonoBleedingEdge\\EmbedRuntime\\mono-2.0-bdwgc.dll" : u"C:\\Game\\GameAssembly.dll";
   module.base = reinterpret_cast<uintptr_t>(image.base);
   module.lookup = [&image](std::string_view name) { return image.Export(name); };
   module.size = image.size;
@@ -1019,6 +1027,26 @@ extern "C" int ub_il2cpp_probe_run(const char* dllPath, const char* dataDir, con
     const auto dll = CallWindows(guest, report, image.entryPoint,
                                  {reinterpret_cast<uintptr_t>(image.base), Win32::DLL_PROCESS_ATTACH, 0});
     report.Line("DllMain(DLL_PROCESS_ATTACH) returned %#llx", static_cast<unsigned long long>(dll.rax));
+  }
+
+  if (mono) {
+    // Explicit null checks in JIT code: a null dereference then needs no hardware fault, which the device
+    // has no path for into Mono's vectored handler.
+    Win32::SetGuestEnvironment("MONO_DEBUG", "explicit-null-checks");
+    const std::string data = dataDir ? dataDir : "";
+    const std::string managedHost = data + "/Managed";
+    std::string game = data;
+    if (const size_t slash = game.find_last_of('/'); slash != std::string::npos) game.resize(slash);
+    MonoIl2cpp::Config cfg {Win32::ToUtf8(Win32::WindowsPath(managedHost)),
+                            Win32::ToUtf8(Win32::WindowsPath(game + "/MonoBleedingEdge")), managedHost};
+    report.Line("Mono: assemblies %s, runtime files %s", cfg.managedDir.c_str(), cfg.monoDir.c_str());
+    IcallBridge::Init(&runtime);
+    const bool bound = MonoIl2cpp::Init([&image](std::string_view name) { return image.Export(name); }, &BridgeCall,
+                                        MonoIl2cpp::CallbacksFrom(&runtime), cfg);
+    report.Line("Mono: il2cpp-over-Mono layer %s; il2cpp_init left to the Unity engine", bound ? "bound" : "NOT bound (exports missing)");
+    (void)engine.release();
+    MachFault::UnregisterThisThread();
+    return finish(bound ? 0 : 1);
   }
 
   // Point il2cpp at the game's data folder (where it finds il2cpp_data/Metadata/global-metadata.dat).

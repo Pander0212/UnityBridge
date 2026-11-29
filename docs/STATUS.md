@@ -1812,3 +1812,4 @@ that its host checks are done).
     read through Mach and assigned to a library (Husk's loader for the Android libraries, dladdr for the
     app's). Anything in neither counts as FEXCore's JIT code, i.e. the game's x86 code. Every 15 s for two
     minutes the shares go into the log ("profile UnityMain: ...").
+- **IPA run 110** (3460da4: safe area, profiler) built.

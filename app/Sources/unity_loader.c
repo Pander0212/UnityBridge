@@ -1735,6 +1735,9 @@ static void *profiler(void *arg)
                 prof_note(w, where);
             }
         }
+        // The memory, every 2 minutes for the whole session (run 119: ended after 20 minutes, the
+        // footprint 3.1 GB of ~4.1 GB at one minute): what grows, by VM tag.
+        if (round % 8 == 7) ub_memory_dump("UB_MEM");
         if (round >= 8) {
             memset(g_prof, 0, sizeof(g_prof));
             memset(g_prof_total, 0, sizeof(g_prof_total));

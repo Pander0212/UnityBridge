@@ -28,12 +28,16 @@ final class GameLayerView: UIView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    /// The game renders at this share of the screen's pixels; Core Animation scales the drawable up.
+    /// Run 119: late drops were the GPU's (the GL worker waiting for drawables), at 2202x1119.
+    static let renderScale: CGFloat = 0.85
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = window?.screen.scale ?? UIScreen.main.scale
+        let scale = (window?.screen.scale ?? UIScreen.main.scale) * GameLayerView.renderScale
         contentScaleFactor = scale
         layer.contentsScale = scale
-        (layer as? CAMetalLayer)?.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        (layer as? CAMetalLayer)?.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
         if bounds.width > bounds.height { report() }  // Unity's games are landscape
     }
 

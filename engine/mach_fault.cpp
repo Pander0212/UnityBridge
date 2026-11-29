@@ -212,7 +212,7 @@ void DumpMemoryImpl(const char* tag) {
 // and the free gaps between them: the largest gap is the biggest mmap that can still succeed.
 void DumpAddressSpace(const char* tag) {
   char buf[256];
-  struct TagSum { unsigned tag; uint64_t bytes; } sums[16] {};
+  struct TagSum { unsigned tag; uint64_t bytes, dirty; } sums[16] {};
   uint64_t reservedOnly = 0, used = 0, freeTotal = 0, gapMax = 0, gapAt = 0, ceiling = 0, prevEnd = 0;
   int gaps512 = 0;
   vm_address_t address = 0x100000000;  // above __PAGEZERO
@@ -235,8 +235,11 @@ void DumpAddressSpace(const char* tag) {
     }
     used += size;
     if (info.protection == 0) reservedOnly += size;
+    // Dirty and compressed pages: what counts against the app's memory limit (M8: run 119 was ended
+    // after 20 minutes with the footprint near it).
+    const uint64_t dirty = (static_cast<uint64_t>(info.pages_dirtied) + info.pages_swapped_out) * vm_page_size;
     for (auto& s : sums) {
-      if (s.bytes == 0 || s.tag == info.user_tag) { s.tag = info.user_tag; s.bytes += size; break; }
+      if (s.bytes == 0 || s.tag == info.user_tag) { s.tag = info.user_tag; s.bytes += size; s.dirty += dirty; break; }
     }
     prevEnd = address + size;
     address += size;
@@ -265,12 +268,13 @@ void DumpAddressSpace(const char* tag) {
   for (int k = 0; k < 6; ++k) {
     int best = -1;
     for (int i = 0; i < 16; ++i)
-      if (sums[i].bytes && (best < 0 || sums[i].bytes > sums[best].bytes)) best = i;
+      if (sums[i].bytes && (best < 0 || sums[i].dirty > sums[best].dirty)) best = i;
     if (best < 0) break;
-    std::snprintf(buf, sizeof(buf), "%s   tag %u: %llu MiB\n", tag, sums[best].tag,
-                  static_cast<unsigned long long>(sums[best].bytes >> 20));
+    std::snprintf(buf, sizeof(buf), "%s   tag %u: %llu MiB mapped, %llu MiB dirty or compressed\n", tag, sums[best].tag,
+                  static_cast<unsigned long long>(sums[best].bytes >> 20), static_cast<unsigned long long>(sums[best].dirty >> 20));
     WriteStr(buf);
     sums[best].bytes = 0;
+    sums[best].dirty = 0;
   }
 }
 

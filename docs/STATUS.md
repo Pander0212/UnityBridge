@@ -1916,3 +1916,15 @@ that its host checks are done).
       pauses over 30 ms (`world stopped for N ms`), to confirm the GC.
     - (3) The quality hook also turns 2x MSAA off (QualitySettings.antiAliasing, icall 976).
 - **IPA run 119** (37c860d: IntegerOnly calls, GC pause log, MSAA off) built.
+- **Run 119 on the device (2026-11-29): ~20 minutes of play, then the app ended without a report.**
+  - The quality hook turned off shadows, one pixel light, realtime reflection probes and 2x MSAA.
+  - No GC stop over 30 ms was logged, so run 118's whole stalls were not the GC.
+  - 69,000 frames in ~20 minutes. The late drops are steady 7 frames per 250 ms with the GL worker waiting
+    74-90 % for a drawable: frames just over 16.7 ms that fall back to 30 FPS on the 60 Hz display.
+  - Memory: footprint 0.9 GB at 1 s, 1.5 GB at 5 s, 1.9 GB at 10 s, 3.1 GB at 30-60 s, against a limit of
+    about 4.1 GB. An end with no report after 20 minutes fits iOS ending the app at its memory limit.
+  - Changes:
+    - The memory dump runs every 2 minutes for the whole session, and its per-tag lines now give dirty plus
+      compressed pages (what counts against the limit) beside the mapped size, sorted by that.
+    - The game renders at 85 % of the view's pixels (`GameLayerView.renderScale`; Core Animation scales the
+      drawable up; touches use the same scale): about 28 % fewer pixels for the GPU.

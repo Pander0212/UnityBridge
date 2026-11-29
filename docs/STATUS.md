@@ -2099,3 +2099,4 @@ that its host checks are done).
     cookie, falling back to the bare config.
   - Audio tracks are listed by default on Apple platforms (still hidden on the host, where no backend
     decodes them).
+- **IPA run 130** (badfedb: Husk's audio output installed, AAC for videos) built.

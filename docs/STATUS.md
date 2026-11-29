@@ -1974,3 +1974,15 @@ that its host checks are done).
   and the 262 k sample slots overflowed. Next: sites printed as library+offset (with symbol) without the
   name table, 1 M slots, 1 in 64 sampling.
 - **IPA run 126** (985a3f4: leak sites as library+offset) built.
+- **Run 126 (2026-11-29): the leak is in Husk's JNI.** Sites by library+offset:
+  - `tl_jni_new_string <- String_init_bytes <- invoke` (~72 bytes each, ~262 MiB at ~10 min): Java Strings
+    made through JNI NewObject(String, <init>([B)).
+  - `tl_jni_new_prim_array <- libunity+0x9d215c <- IcallBridge::Marshal` (~88 + 22 MiB): primitive arrays
+    made through the game's C# AndroidJNI calls.
+  - `strdup <- lookup_field <- tl_jni_set_field` (~14 bytes, ~54 MiB): 14 bytes is "detailMessage", the
+    exception message field.
+  - Husk never frees a Java object once its Java runtime is up (`tl_jni_unref` returns early under tl_dvm:
+    "a tracing collector's job", and there is none). So everything made per frame stays.
+  - JNI tracing showed `Choreographer$FrameCallback.doFrame` proxy invocations every frame (a C#
+    AndroidJavaProxy). Next: six frames per site (keyed by the nearest two), to see which Java or C# code
+    drives these allocations before changing Husk's object lifetime.

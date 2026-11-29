@@ -1687,7 +1687,7 @@ extern malloc_logger_t *malloc_logger;
 #define LEAK_SLOTS (1u << 20)
 #define LEAK_SITES 65536u
 typedef struct { uintptr_t ptr; uint32_t size, site; } leak_slot;
-typedef struct { uintptr_t pc[3]; uint64_t live; uint32_t n; } leak_site;
+typedef struct { uintptr_t pc[6]; uint64_t live; uint32_t n; } leak_site;
 static leak_slot *g_leak_slots;
 static leak_site *g_leak_sites;
 static os_unfair_lock g_leak_lock = OS_UNFAIR_LOCK_INIT;
@@ -1698,13 +1698,16 @@ static uintptr_t g_malloc_lo, g_malloc_hi;  /* libsystem_malloc's text, to skip 
 // code's many distinct return addresses, and everything after was dropped. Now keyed by the nearest
 // frame only (the two outer ones are those of its first sample), in a bigger table, with the drops counted.
 static uint64_t g_leak_dropped, g_leak_live_total;
-static uint32_t leak_site_of(const uintptr_t pc[3])
+// Run 126: keyed by the nearest two frames, six kept (from the first sample of a site), to see who
+// calls Husk's JNI code that leaks.
+static uint32_t leak_site_of(const uintptr_t pc[6])
 {
-    uint32_t h = (uint32_t)((pc[0] >> 2) * 2654435761u) % LEAK_SITES;
+    const uintptr_t k0 = pc[0] ? pc[0] : 1;
+    uint32_t h = (uint32_t)((k0 >> 2) * 2654435761u ^ (pc[1] >> 2) * 40503u) % LEAK_SITES;
     for (uint32_t probe = 0; probe < 64; probe++, h = (h + 1) % LEAK_SITES) {
         leak_site *s = &g_leak_sites[h];
-        if (!s->pc[0]) { s->pc[0] = pc[0] ? pc[0] : 1; s->pc[1] = pc[1]; s->pc[2] = pc[2]; return h; }
-        if (s->pc[0] == (pc[0] ? pc[0] : 1)) return h;
+        if (!s->pc[0]) { s->pc[0] = k0; for (int i = 1; i < 6; i++) s->pc[i] = pc[i]; return h; }
+        if (s->pc[0] == k0 && s->pc[1] == pc[1]) return h;
     }
     return UINT32_MAX;
 }
@@ -1734,7 +1737,7 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
         os_unfair_lock_unlock(&g_leak_lock);
     }
     if (!made || !size || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 63)) return;
-    uintptr_t pc[3] = {0, 0, 0};
+    uintptr_t pc[6] = {0, 0, 0, 0, 0, 0};
     int got = 0;
     // Run 122: a FEX thread's frame chain held garbage (fp 0xffff...ff0) and reading it faulted. Only
     // frames inside this thread's own stack are followed.
@@ -1744,7 +1747,7 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
         t_stack_lo = t_stack_hi - pthread_get_stacksize_np(pthread_self());
     }
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    for (int depth = 0; depth < 24 && got < 3 && fp >= t_stack_lo && fp + 16 <= t_stack_hi && !(fp & 7); depth++) {
+    for (int depth = 0; depth < 32 && got < 6 && fp >= t_stack_lo && fp + 16 <= t_stack_hi && !(fp & 7); depth++) {
         const uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1] & 0x0000ffffffffffffull;
         if (ret && (ret < g_malloc_lo || ret >= g_malloc_hi) && ret != (uintptr_t)&leak_logger) pc[got++] = ret;
         if (next <= fp) break;
@@ -1855,13 +1858,11 @@ static void leak_report(void)
         }
     }
     for (int k = 0; k < TOP && top[k].live; k++) {
-        char a[160], b[160], c[160];
-        leak_describe(top[k].pc[0], a, sizeof(a));
-        leak_describe(top[k].pc[1], b, sizeof(b));
-        leak_describe(top[k].pc[2], c, sizeof(c));
-        line("leak finder: ~%llu MiB live (%u samples x64, ~%llu bytes each) from %s <- %s <- %s",
+        char fr[6][120];
+        for (int i = 0; i < 6; i++) leak_describe(top[k].pc[i], fr[i], sizeof(fr[i]));
+        line("leak finder: ~%llu MiB live (%u samples x64, ~%llu bytes each) from %s <- %s <- %s <- %s <- %s <- %s",
              (unsigned long long)((top[k].live * 64) >> 20), top[k].n,
-             (unsigned long long)(top[k].n ? top[k].live / top[k].n : 0), a, b, c);
+             (unsigned long long)(top[k].n ? top[k].live / top[k].n : 0), fr[0], fr[1], fr[2], fr[3], fr[4], fr[5]);
     }
 }
 

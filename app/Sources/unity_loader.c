@@ -235,6 +235,24 @@ static unsigned g_draw_fbo, g_read_fbo, g_screen_fbo;
 static const bool g_window_upper_left = true;
 static void (*r_glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned, unsigned);
 
+// Run 110: almost every object see-through. ANGLE's upper-left clip origin flips the winding of what
+// is drawn, and the front face did not follow: the back faces were drawn and the front ones culled. So
+// while the origin is upper-left, the engine's glFrontFace is given the other way round.
+static void (*r_glFrontFace)(unsigned);
+static unsigned g_front_face = 0x0901;  /* GL_CCW, GL's default */
+static void apply_front_face(void)
+{
+    if (!r_glFrontFace) r_glFrontFace = g_bionic_dlsym ? (void (*)(unsigned))g_bionic_dlsym(g_gl_handle, "glFrontFace") : NULL;
+    if (!r_glFrontFace) return;
+    const unsigned flipped = g_front_face == 0x0901 ? 0x0900 /* GL_CW */ : 0x0901;
+    r_glFrontFace(g_clip_upper == 1 ? flipped : g_front_face);
+}
+static void w_glFrontFace(unsigned mode)
+{
+    g_front_face = mode;
+    apply_front_face();
+}
+
 static void apply_clip_origin(void)
 {
     if (!g_d3d_conventions || !p_glClipControl) return;
@@ -245,6 +263,7 @@ static void apply_clip_origin(void)
     if (upper == g_clip_upper) return;
     p_glClipControl(upper ? 0x8CA2 /* GL_UPPER_LEFT */ : 0x8CA1 /* GL_LOWER_LEFT */, 0x935E /* GL_NEGATIVE_ONE_TO_ONE */);
     g_clip_upper = upper;
+    apply_front_face();
 }
 
 static void w_glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1, unsigned mask, unsigned filter)
@@ -311,6 +330,10 @@ static void *ub_dlsym(void *handle, const char *name)
         g_gl_handle = handle;
         r_glGetInternalformativ = (void (*)(unsigned, unsigned, unsigned, int, int *))r;
         return (void *)w_glGetInternalformativ;
+    }
+    if (r && name && !strcmp(name, "glFrontFace")) {
+        r_glFrontFace = (void (*)(unsigned))r;
+        return (void *)w_glFrontFace;
     }
     if (r && name && !strcmp(name, "glBlitFramebuffer")) {
         r_glBlitFramebuffer = (void (*)(int, int, int, int, int, int, int, int, unsigned, unsigned))r;
@@ -1448,6 +1471,7 @@ static void *hang_watch(void *arg)
 #define PROF_BUCKETS 48
 typedef struct { const char *name; unsigned long n; } prof_bucket;
 static prof_bucket g_prof[2][PROF_BUCKETS];
+static bool g_prof_symbols;  /* names with symbols: only for the callers of waits */
 static unsigned long g_prof_total[2];
 
 static void prof_note(int which, const char *name)
@@ -1471,18 +1495,28 @@ static const char *prof_where(uint64_t pc)
     Dl_info di;
     if (lib) {
         const char *slash = strrchr(lib, '/');
-        (void)sym;
-        snprintf(buf, sizeof(buf), "%s", slash ? slash + 1 : lib);
+        snprintf(buf, sizeof(buf), "%s%s%.50s", slash ? slash + 1 : lib, g_prof_symbols && sym ? ":" : "", g_prof_symbols && sym ? sym : "");
     } else if (dladdr((const void *)pc, &di) && di.dli_fname) {
         const char *slash = strrchr(di.dli_fname, '/');
         const char *base = slash ? slash + 1 : di.dli_fname;
         if (!strcmp(base, "UnityBridgeProbe") && di.dli_sname) snprintf(buf, sizeof(buf), "app:%.60s", di.dli_sname);
+        else if (g_prof_symbols && di.dli_sname) snprintf(buf, sizeof(buf), "%.30s:%.55s", base, di.dli_sname);
         else snprintf(buf, sizeof(buf), "%s", base);
     } else {
         snprintf(buf, sizeof(buf), "JIT (game code under FEX)");
     }
     for (int i = 0; i < ninterned; i++) if (!strcmp(interned[i], buf)) return interned[i];
     if (ninterned >= 256) return "other";
+    snprintf(interned[ninterned], sizeof(interned[0]), "%s", buf);
+    return interned[ninterned++];
+}
+
+static const char *prof_where_name(const char *buf)
+{
+    static char interned[128][120];
+    static int ninterned;
+    for (int i = 0; i < ninterned; i++) if (!strcmp(interned[i], buf)) return interned[i];
+    if (ninterned >= 128) return "wait<-other";
     snprintf(interned[ninterned], sizeof(interned[0]), "%s", buf);
     return interned[ninterned++];
 }
@@ -1499,9 +1533,9 @@ static void prof_report(int which, const char *who)
     prof_bucket sorted[PROF_BUCKETS];
     memcpy(sorted, g_prof[which], sizeof(sorted));
     qsort(sorted, PROF_BUCKETS, sizeof(sorted[0]), prof_cmp);
-    char out[900];
+    char out[1000];
     size_t k = 0;
-    for (int i = 0; i < 10 && sorted[i].name && k + 100 < sizeof(out); i++)
+    for (int i = 0; i < 12 && sorted[i].name && k + 130 < sizeof(out); i++)
         k += (size_t)snprintf(out + k, sizeof(out) - k, "%s%s %.0f%%", i ? ", " : "", sorted[i].name,
                               100.0 * (double)sorted[i].n / (double)g_prof_total[which]);
     line("profile %s (%lu samples): %s", who, g_prof_total[which], out);
@@ -1540,7 +1574,28 @@ static void *profiler(void *arg)
                 const kern_return_t kr = thread_get_state(ports[w], ARM_THREAD_STATE64, (thread_state_t)&st, &n);
                 thread_resume(ports[w]);
                 if (kr != KERN_SUCCESS) continue;
-                prof_note(w, prof_where((uint64_t)arm_thread_state64_get_pc(st)));
+                const char *where = prof_where((uint64_t)arm_thread_state64_get_pc(st));
+                // A wait: who waits. The frame chain (read with vm_read_overwrite, so a bad pointer
+                // cannot fault) up to the first frame outside the system's libraries.
+                if (!strncmp(where, "libsystem_", 10) || !strncmp(where, "libdispatch", 11) || !strncmp(where, "libc++", 6)) {
+                    uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st), lr = (uint64_t)arm_thread_state64_get_lr(st);
+                    g_prof_symbols = true;
+                    const char *caller = prof_where(lr & 0x0000ffffffffffffull);
+                    for (int depth = 0; depth < 12 && (!strncmp(caller, "libsystem_", 10) || !strncmp(caller, "libdispatch", 11) ||
+                                                       !strncmp(caller, "libc++", 6)); depth++) {
+                        uint64_t frame[2] = {0, 0};
+                        vm_size_t got = 0;
+                        if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(frame), (vm_address_t)frame, &got) != KERN_SUCCESS)
+                            break;
+                        fp = frame[0];
+                        caller = prof_where(frame[1] & 0x0000ffffffffffffull);
+                    }
+                    g_prof_symbols = false;
+                    char nm[120];
+                    snprintf(nm, sizeof(nm), "wait<-%s", caller);
+                    where = prof_where_name(nm);
+                }
+                prof_note(w, where);
             }
         }
         line("profile: %lu frames presented so far", tl_egl_frames_presented());

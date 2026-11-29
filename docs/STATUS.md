@@ -1813,3 +1813,17 @@ that its host checks are done).
     app's). Anything in neither counts as FEXCore's JIT code, i.e. the game's x86 code. Every 15 s for two
     minutes the shares go into the log ("profile UnityMain: ...").
 - **IPA run 110** (3460da4: safe area, profiler) built.
+- **Run 110 on the device (2026-11-29):** menus reachable. Almost every object is see-through, not only
+  the character. The first profiles:
+  - UnityMain spends 70-88 % of its samples in libsystem_kernel (waiting), 8-13 % in libunity, only
+    4-15 % in the game's x86 code under FEX, and 1-3 % in the bridge (CallWin64, XMM state).
+  - The GL worker spends 61-89 % waiting, 6-16 % in ANGLE, 2-4 % in the Metal driver.
+  - So the 6-9 FPS are not CPU-bound emulation: both threads mostly wait.
+  - Changes:
+    - **See-through objects**: back faces drawn, front faces culled. The upper-left clip origin flips the
+      winding, and ANGLE's front face did not follow. So while the origin is upper-left (now always), the
+      engine's glFrontFace (interposed) is applied the other way round, and the GL default (CCW) is turned
+      to CW when the origin changes.
+    - **Profiler**: a sample in the system libraries is attributed to the first caller outside them, as
+      `wait<-library:symbol`. The frame chain is read with vm_read_overwrite, so it cannot fault. This shows
+      who waits: Unity for its GL worker, the worker for a Metal drawable, Husk's looper, or something else.

@@ -439,12 +439,15 @@ static void patch_uv_starts_at_top(tl_lib *unity)
                                          0x52800009u /* mov w9, #0 */, "D3D conventions");
     // The quality hook reads libunity 2022.3.62f3's icall table at fixed offsets: only for that build
     // (which the D3D-conventions instruction identifies). M10: other versions (2019.2) are left alone.
-    if (g_d3d_conventions) ub_il2cpp_set_main_hook(quality_hook);
-    // M10: libunity 2019.2.15f1 (gles::InitCaps at +0x76f390) stores the same flag at caps+0xdc:
-    // orr w8, wzr, #1 at +0x76f93c before strb w8, [x19, #0xdc].
-    else g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE_2019_2, 0x320003e8u /* orr w8, wzr, #1 */,
-                                              0x52800008u /* mov w8, #0 */, "D3D conventions (2019.2)");
-    else line("quality hook: not this libunity build (2022.3.62f3 only); settings left as the game makes them");
+    if (g_d3d_conventions) {
+        ub_il2cpp_set_main_hook(quality_hook);
+    } else {
+        line("quality hook: not this libunity build (2022.3.62f3 only); settings left as the game makes them");
+        // M10: libunity 2019.2.15f1 (gles::InitCaps at +0x76f390) stores the same flag at caps+0xdc:
+        // orr w8, wzr, #1 at +0x76f93c before strb w8, [x19, #0xdc].
+        g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE_2019_2, 0x320003e8u /* orr w8, wzr, #1 */,
+                                             0x52800008u /* mov w8, #0 */, "D3D conventions (2019.2)");
+    }
     line("D3D conventions: %s (GraphicsCaps.usesOpenGLTextureCoords = 0, render targets drawn upper-left)",
          g_d3d_conventions ? "on" : "off");
     const bool swappy_off = patch_unity_insn(unity, UB_UNITY_SWAPPY_CHECK, 0xb50000c8u /* cbnz x8, +0x18 */,

@@ -1796,3 +1796,7 @@ that its host checks are done).
     framebuffer 0 as the back buffer. From then on it is drawn with the lower-left origin, like the window.
     The first blits are logged (source, target, rectangles).
 - **IPA run 108** (b01df24: back buffer keeps the lower-left origin) built.
+- **Run 108 (2026-11-29): still upside down.** The log shows no glBlitFramebuffer at all: Unity copies
+  its back buffer to the window with a draw, so the back buffer was never recognised. Change: the window
+  (framebuffer 0) is drawn with the upper-left origin too. Every target is then upper-left, as on D3D,
+  and the copy into the window turns the rows over once more. Blit detection stays, for engines that blit.

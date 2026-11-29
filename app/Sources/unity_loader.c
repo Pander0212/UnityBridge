@@ -232,12 +232,16 @@ static int g_clip_upper = -1;
 // Unity (no inverted projection), so it keeps the lower-left origin too. It is recognised by that
 // blit (read framebuffer -> framebuffer 0) and from then on treated like framebuffer 0.
 static unsigned g_draw_fbo, g_read_fbo, g_screen_fbo;
+static const bool g_window_upper_left = true;
 static void (*r_glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned, unsigned);
 
 static void apply_clip_origin(void)
 {
     if (!g_d3d_conventions || !p_glClipControl) return;
-    const int upper = g_draw_fbo != 0 && g_draw_fbo != g_screen_fbo;
+    // Run 108: Unity copies its back buffer to the window with a draw, not a blit, so it was never
+    // recognised, and the frame stayed upside down. The window is drawn upper-left as well now: the
+    // copy turns the back buffer's rows over once more, as on D3D, where every target is upper-left.
+    const int upper = g_window_upper_left ? 1 : (g_draw_fbo != 0 && g_draw_fbo != g_screen_fbo);
     if (upper == g_clip_upper) return;
     p_glClipControl(upper ? 0x8CA2 /* GL_UPPER_LEFT */ : 0x8CA1 /* GL_LOWER_LEFT */, 0x935E /* GL_NEGATIVE_ONE_TO_ONE */);
     g_clip_upper = upper;

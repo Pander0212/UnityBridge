@@ -1892,3 +1892,13 @@ that its host checks are done).
     turns off realtime reflection probes (up to six renders of the scene). Each is logged with its old value.
     MSAA 2x stays: it costs GPU, which is not the limit, and looks better.
 - **IPA run 117** (17c2b1d: soft particles, pixel lights, reflection probes) built.
+- **Run 117 on the device (2026-11-29): often 60 FPS**; drops to 30-36 in mini games, to about 40 when
+  running across the map.
+  - The hook found: shadows 2 -> off, pixel lights 2 -> 1, realtime reflection probes -> off (soft
+    particles were already off).
+  - In the profile the GL worker now waits 78 % on QuartzCore (the next drawable: the 60 Hz display),
+    and UnityMain is at 24 % CPU.
+  - Next: **drop detection**. The profiler keeps a quarter-second window beside its 15 s totals. Every
+    250 ms, fewer than 8 frames (under ~30 FPS) once the game is up is logged as `drop:` with the top
+    entries of UnityMain and the GL worker in that window (at most 40). It runs for the whole session; the
+    full reports still stop after 2 minutes.

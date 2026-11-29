@@ -1551,8 +1551,22 @@ static prof_bucket g_prof[2][PROF_BUCKETS];
 static bool g_prof_symbols;  /* names with symbols: only for the callers of waits */
 static unsigned long g_prof_total[2];
 
+// The current quarter second, separately: a slow one (a drop) is logged with what the threads did in it.
+static prof_bucket g_win[2][PROF_BUCKETS];
+static unsigned long g_win_total[2];
+
+static void win_note(int which, const char *name)
+{
+    g_win_total[which]++;
+    for (int i = 0; i < PROF_BUCKETS; i++) {
+        if (!g_win[which][i].name) { g_win[which][i].name = name; g_win[which][i].n = 1; return; }
+        if (g_win[which][i].name == name || !strcmp(g_win[which][i].name, name)) { g_win[which][i].n++; return; }
+    }
+}
+
 static void prof_note(int which, const char *name)
 {
+    win_note(which, name);
     g_prof_total[which]++;
     for (int i = 0; i < PROF_BUCKETS; i++) {
         if (!g_prof[which][i].name) { g_prof[which][i].name = name; g_prof[which][i].n = 1; return; }
@@ -1609,6 +1623,20 @@ static int prof_cmp(const void *a, const void *b)
     return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
 }
 
+static int prof_cmp(const void *a, const void *b);
+// "top three" of a window's buckets, into out.
+static void win_top(int which, char *out, size_t cap)
+{
+    prof_bucket sorted[PROF_BUCKETS];
+    memcpy(sorted, g_win[which], sizeof(sorted));
+    qsort(sorted, PROF_BUCKETS, sizeof(sorted[0]), prof_cmp);
+    size_t k = 0;
+    out[0] = 0;
+    for (int i = 0; i < 4 && sorted[i].name && g_win_total[which] && k + 100 < cap; i++)
+        k += (size_t)snprintf(out + k, cap - k, "%s%s %.0f%%", i ? ", " : "", sorted[i].name,
+                              100.0 * (double)sorted[i].n / (double)g_win_total[which]);
+}
+
 static void prof_report(int which, const char *who)
 {
     if (!g_prof_total[which]) return;
@@ -1631,9 +1659,27 @@ static void *profiler(void *arg)
     pthread_setname_np("UB profiler");
     mach_port_t ports[2] = {0, 0};
     const char *names[2] = {"UnityMain", "UnityGfxDeviceWorker"};
-    for (int round = 0; round < 8; round++) {
+    for (int round = 0;; round++) {  // drop detection for as long as the game runs; full reports for 2 minutes
         for (int tick = 0; tick < 3000; tick++) {  // 15 s
             usleep(5000);
+            // Every 250 ms: fewer than 8 frames (under ~30 FPS) after the game is up is a drop, logged
+            // with what UnityMain and the GL worker did in that quarter second (at most 40 of them).
+            if (tick % 50 == 49) {
+                static unsigned long last_frames;
+                static int drops_logged;
+                const unsigned long frames = tl_egl_frames_presented();
+                const unsigned long got = frames - last_frames;
+                last_frames = frames;
+                if (frames > 600 && got < 8 && drops_logged < 40) {
+                    char a[420], b[420];
+                    win_top(0, a, sizeof(a));
+                    win_top(1, b, sizeof(b));
+                    line("drop: %lu frames in 250 ms; UnityMain: %s | GL worker: %s", got, a, b);
+                    drops_logged++;
+                }
+                memset(g_win, 0, sizeof(g_win));
+                memset(g_win_total, 0, sizeof(g_win_total));
+            }
             for (int w = 0; w < 2; w++) {
                 if (!ports[w]) {
                     if (tick % 200) continue;
@@ -1681,6 +1727,11 @@ static void *profiler(void *arg)
                 }
                 prof_note(w, where);
             }
+        }
+        if (round >= 8) {
+            memset(g_prof, 0, sizeof(g_prof));
+            memset(g_prof_total, 0, sizeof(g_prof_total));
+            continue;
         }
         line("profile: %lu frames presented so far", tl_egl_frames_presented());
         // Which threads work: each thread's CPU use now (thread_basic_info.cpu_usage, of TH_USAGE_SCALE),

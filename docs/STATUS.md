@@ -1961,3 +1961,8 @@ that its host checks are done).
   The report also gives the total live sampled bytes (to compare with the tag-2 growth) and the number of
   samples dropped.
 - **IPA run 124** (b1d3095: leak finder by nearest frame) built.
+- **Run 124 (2026-11-29): the leak is not a growing set of live mallocs >= 512 bytes.** No samples were
+  dropped, and the sampled live total stayed at ~121 MiB (one 80 MiB block from the game's code, Metal,
+  AGX, objc, operator new), while tag 2 grew to 894 MiB. Either many small blocks under 512 bytes, or memory
+  malloc keeps after frees (iOS 26's allocator). Next: samples of any size, and each malloc zone's own
+  statistics (size in use, blocks, size allocated from the system) in the report.

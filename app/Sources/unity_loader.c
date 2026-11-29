@@ -1681,6 +1681,7 @@ static void prof_report(int which, const char *who)
 // samples are logged. Nothing in the logger allocates: fixed tables under an unfair lock.
 #include <os/lock.h>
 #include <mach-o/loader.h>
+#include <malloc/malloc.h>
 typedef void (malloc_logger_t)(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t result, uint32_t skip);
 extern malloc_logger_t *malloc_logger;
 #define LEAK_SLOTS (1u << 18)
@@ -1732,7 +1733,7 @@ static void leak_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2, uintptr_t
         }
         os_unfair_lock_unlock(&g_leak_lock);
     }
-    if (!made || size < 512 || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 15)) return;
+    if (!made || !size || (atomic_fetch_add_explicit(&g_leak_tick, 1, memory_order_relaxed) & 15)) return;
     uintptr_t pc[3] = {0, 0, 0};
     int got = 0;
     // Run 122: a FEX thread's frame chain held garbage (fp 0xffff...ff0) and reading it faulted. Only
@@ -1790,7 +1791,7 @@ static void leak_start(void)
         }
     }
     malloc_logger = leak_logger;
-    line("leak finder: sampling allocations of 512 bytes or more (1 in 16)");
+    line("leak finder: sampling allocations of any size (1 in 16)");
 }
 
 static void leak_report(void)
@@ -1813,6 +1814,21 @@ static void leak_report(void)
     os_unfair_lock_unlock(&g_leak_lock);
     line("leak finder: ~%llu MiB live in all samples (x16), %llu samples dropped (tables full)",
          (unsigned long long)((total * 16) >> 20), (unsigned long long)dropped);
+    // Run 124: the sampled live total stayed at ~121 MiB while tag 2 grew to 894 MiB. Each malloc zone's
+    // own count tells a leak (in use grows) from memory malloc keeps after frees (allocated grows).
+    vm_address_t *zones = NULL;
+    unsigned nzones = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &nzones) == KERN_SUCCESS) {
+        for (unsigned i = 0; i < nzones && i < 16; i++) {
+            malloc_zone_t *z = (malloc_zone_t *)zones[i];
+            malloc_statistics_t st;
+            memset(&st, 0, sizeof(st));
+            malloc_zone_statistics(z, &st);
+            const char *name = malloc_get_zone_name(z);
+            line("malloc zone %s: %llu MiB in use (%u blocks), %llu MiB allocated from the system", name ? name : "?",
+                 (unsigned long long)(st.size_in_use >> 20), st.blocks_in_use, (unsigned long long)(st.size_allocated >> 20));
+        }
+    }
     for (int k = 0; k < TOP && top[k].live; k++) {
         g_prof_symbols = true;
         const char *a = prof_where(top[k].pc[0]), *b = prof_where(top[k].pc[1]), *c = prof_where(top[k].pc[2]);

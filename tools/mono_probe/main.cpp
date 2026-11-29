@@ -30,7 +30,7 @@ extern "C" void ub_win32_host_entry();
 #include "engine/mono_il2cpp.h"
 int RunShimTest(UnityBridge::Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
                 UnityBridge::MonoIl2cpp::GuestCall call, const std::string& managed, const std::string& mono,
-                const std::string& hostManaged);
+                const std::string& hostManaged, void (*threadSetup)());
 
 namespace {
 
@@ -191,7 +191,10 @@ int main(int argc, char** argv) {
   if (argc > 4 && std::string(argv[4]) == "--shim") {
     // The il2cpp-over-Mono layer, driven like libunity drives il2cpp.
     const int r = RunShimTest(runtime, [&image](std::string_view n) { return image.Export(n); }, &CallGuest8,
-                              WindowsPath(argv[2]), WindowsPath(argv[3]), argv[2]);
+                              WindowsPath(argv[2]), WindowsPath(argv[3]), argv[2], [] {
+                                SetupGuestTeb();
+                                Win32::RunTlsCallbacks(Win32::DLL_THREAD_ATTACH);
+                              });
     ReportUnimplemented("after the layer's checks");
     std::_Exit(r);
   }

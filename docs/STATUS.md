@@ -2311,3 +2311,13 @@ that its host checks are done).
     - **all 7,346 icall names** in libunity 2019.2 (`UB_ICALL_NAMES=<file>`) register: 7,336 bridged,
       15 not in the game's assemblies, 0 not bridgeable.
 - **IPA run 138** (250fa09: enum base type, 12,288 icall thunks) built.
+- **Run 138 on the device (2026-11-29): further.**
+  - All icalls register: 9,798 with thunks, 22 absent, 0 not bridgeable. The GLES 3.0 context and surface
+    are up.
+  - It ended in `Assertion at threads.c:1788, condition 'internal' not met`, right after a new engine
+    thread made its first call into the layer ("bridge thread: FEX thread heap ready").
+  - Unity asks `il2cpp_thread_current()` whether a thread is attached before attaching it. il2cpp answers
+    NULL; Mono's `mono_thread_current` asserts on a thread it does not know.
+  - Fix: `il2cpp_thread_current` returns NULL when Mono has no current domain on the thread.
+  - Host check with a real second thread: NULL while unattached; after `il2cpp_thread_attach` it is
+    current and makes strings.

@@ -586,7 +586,10 @@ bool MonitorTryWait(uint64_t obj, uint32_t timeout) {
 void MonitorWait(uint64_t obj) { MonitorTryWait(obj, 0xffffffffu); }
 
 uint64_t ThreadAttach(uint64_t domain) { return M(mono_thread_attach, domain ? domain : g_domain); }
-uint64_t ThreadCurrent() { return M(mono_thread_current); }
+// il2cpp_thread_current is NULL on a thread not attached to the runtime (Unity asks before it attaches
+// one); Mono's mono_thread_current asserts there instead (threads.c: `internal' not met, run 138). A thread
+// Mono does not know has no current domain.
+uint64_t ThreadCurrent() { return M(mono_domain_get) ? M(mono_thread_current) : 0; }
 void ThreadDetach(uint64_t t) { M(mono_thread_detach, t); }
 uint64_t* ThreadGetAllAttachedThreads(size_t* size) {
   static uint64_t none[1] = {0};

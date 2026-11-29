@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <string>
 
 namespace {
@@ -54,7 +55,8 @@ int FakeClosestPowerOfTwo(int v) {
 } // namespace
 
 int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
-                MonoIl2cpp::GuestCall call, const std::string& managed, const std::string& mono, const std::string& hostManaged) {
+                MonoIl2cpp::GuestCall call, const std::string& managed, const std::string& mono, const std::string& hostManaged,
+                void (*threadSetup)()) {
   MonoIl2cpp::Config cfg {managed, mono, hostManaged};
   auto make = [&runtime](MonoIl2cpp::HostCallback cb, const char* name) -> uintptr_t {
     if (g_ncbs >= 16) return 0;
@@ -274,6 +276,26 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
   Check(shr && *static_cast<int32_t*>(unbox(shr)) == 2 && g_shadows == 1, "icalls with enum argument and result (QualitySettings.shadows)");
   Check(Fn<void* (*)(const char*)>("il2cpp_resolve_icall")("UnityEngine.Mathf::ClosestPowerOfTwo") ==
             reinterpret_cast<void*>(&FakeClosestPowerOfTwo), "resolve_icall gives the registered function");
+
+  // A thread of the engine's own: not attached, il2cpp_thread_current is NULL; attached, it is a thread.
+  {
+    auto current = Fn<V (*)()>("il2cpp_thread_current");
+    auto attach = Fn<V (*)(V)>("il2cpp_thread_attach");
+    auto detach = Fn<void (*)(V)>("il2cpp_thread_detach");
+    V before = reinterpret_cast<V>(1), after = nullptr, made = nullptr;
+    std::thread t([&] {
+      threadSetup();
+      before = current();
+      made = attach(domain);
+      after = current();
+      V str = strNew("from another thread");
+      if (strLen(str) != 19) after = nullptr;
+      detach(made);
+    });
+    t.join();
+    Check(before == nullptr, "il2cpp_thread_current is NULL on an unattached thread");
+    Check(made && after == made, "il2cpp_thread_attach, then the thread is current and works");
+  }
 
   std::printf("  %s (%d failed)\n", g_failures ? "SHIM FAILED" : "SHIM PASSED", g_failures);
   return g_failures ? 1 : 0;

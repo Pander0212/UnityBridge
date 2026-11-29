@@ -121,10 +121,10 @@ struct Params {
   std::vector<Binding> bindings;
 };
 
-std::optional<Params> ReadParams(const std::string& rec, std::string* error) {
-  In r(reinterpret_cast<const uint8_t*>(rec.data()), rec.size());
+// The parameter tables: cbuffers (each with variables and struct members) and bindings. A 2021.2+
+// parameter record is a version and these; a 2019 subprogram record carries them after its code.
+std::optional<Params> ParseParams(In& r, std::string* error) {
   Params p;
-  r.I32();  // version
   for (int32_t i = 0, n = r.Count(); i < n && r.ok; ++i) {
     CBuffer cb;
     cb.name = r.Bytes();
@@ -170,6 +170,39 @@ std::optional<Params> ReadParams(const std::string& rec, std::string* error) {
     return std::nullopt;
   }
   return p;
+}
+
+std::optional<Params> ReadParams(const std::string& rec, std::string* error) {
+  In r(reinterpret_cast<const uint8_t*>(rec.data()), rec.size());
+  r.I32();  // version
+  return ParseParams(r, error);
+}
+
+// A Unity 2019.1-2020.1 subprogram record (version 201806140, M10): version, GPU program type, four
+// stats, global keywords, local keywords, the code, the source map, the bind channels (count, then
+// source/target pairs), then the parameter tables as above (no version of their own).
+struct Record2019 {
+  CodeRecord code;  // keywords: the global ones
+  std::vector<std::string> localKeywords;
+  Params params;
+};
+
+std::optional<Record2019> ReadRecord2019(const std::string& rec, std::string* error) {
+  In r(reinterpret_cast<const uint8_t*>(rec.data()), rec.size());
+  Record2019 out;
+  r.I32();  // version
+  r.I32();  // GPU program type
+  for (int i = 0; i < 4; ++i) r.I32();  // stats
+  for (int32_t i = 0, n = r.Count(); i < n && r.ok; ++i) out.code.keywords.push_back(r.Bytes());
+  for (int32_t i = 0, n = r.Count(); i < n && r.ok; ++i) out.localKeywords.push_back(r.Bytes());
+  out.code.code = r.Bytes();
+  out.code.sourceMap = r.I32();
+  for (int32_t i = 0, n = r.Count(); i < n && r.ok; ++i) { r.I32(); r.I32(); }  // bind channels
+  if (!r.ok) { *error = "malformed 2019 code record"; return std::nullopt; }
+  auto params = ParseParams(r, error);
+  if (!params) return std::nullopt;
+  out.params = std::move(*params);
+  return out;
 }
 
 std::string CodeRecordBytes(const std::string& source, const CodeRecord& vs) {
@@ -286,9 +319,11 @@ std::optional<Segments> PlatformBlob(Value& shader, uint32_t platform) {
   const size_t p = size_t(i);
   if (p >= offsets->items.size() || p >= compressed->items.size() || p >= decompressed->items.size())
     return std::nullopt;
-  const auto& off = offsets->items[p].items;
-  const auto& cl = compressed->items[p].items;
-  const auto& dl = decompressed->items[p].items;
+  // Before 2021.2 (M10: 2019.2) each platform has one offset and length, not a list of segments.
+  const auto entries = [](const Value& v) { return v.kind == Value::Kind::Vector ? v.items : std::vector<Value> {v}; };
+  const auto off = entries(offsets->items[p]);
+  const auto cl = entries(compressed->items[p]);
+  const auto dl = entries(decompressed->items[p]);
   if (off.empty() || off.size() != cl.size() || off.size() != dl.size()) return std::nullopt;
   Segments segments;
   for (size_t s = 0; s < off.size(); ++s) {
@@ -301,17 +336,18 @@ std::optional<Segments> PlatformBlob(Value& shader, uint32_t platform) {
   return segments;
 }
 
-std::optional<std::string> Record(const Segments& segments, uint64_t index) {
+// `entry`: the record table's entry size, 12 bytes (offset, length, segment) from 2019.3, 8 before.
+std::optional<std::string> Record(const Segments& segments, uint64_t index, size_t entry = 12) {
   if (segments.empty()) return std::nullopt;
   const auto& table = segments[0];
   int32_t count = 0;
   if (table.size() < 4) return std::nullopt;
   std::memcpy(&count, table.data(), 4);
-  if (count < 0 || index >= uint64_t(count) || 4 + 12 * (index + 1) > table.size()) return std::nullopt;
+  if (count < 0 || index >= uint64_t(count) || 4 + entry * (index + 1) > table.size()) return std::nullopt;
   int32_t off = 0, len = 0, segment = 0;
-  std::memcpy(&off, table.data() + 4 + 12 * index, 4);
-  std::memcpy(&len, table.data() + 8 + 12 * index, 4);
-  std::memcpy(&segment, table.data() + 12 + 12 * index, 4);
+  std::memcpy(&off, table.data() + 4 + entry * index, 4);
+  std::memcpy(&len, table.data() + 8 + entry * index, 4);
+  if (entry >= 12) std::memcpy(&segment, table.data() + 12 + entry * index, 4);
   if (segment < 0 || size_t(segment) >= segments.size()) return std::nullopt;
   const auto& data = segments[size_t(segment)];
   if (off < 0 || len < 0 || size_t(off) + size_t(len) > data.size()) return std::nullopt;
@@ -538,27 +574,25 @@ struct Pair {
   std::string code, params;  // the GLES3 records
 };
 
-std::optional<Pair> TranslatePair(const Segments& dx, uint64_t vsCode, uint64_t vsParams,
-                                  uint64_t psCode, uint64_t psParams, const Value& vsProg, const Value& psProg,
-                                  const std::map<int64_t, std::string>& names, std::string* error,
-                                  std::string* notes) {
+// One vertex/pixel pair translated: the GLSL program and its tables.
+struct GlesOut {
+  std::string source;
+  std::vector<Var> globals;
+  int32_t globalsSize = 0;
+  std::vector<Ubo> ubos;
+  std::vector<ShaderXlat::GlslTexture> textures;
+};
+
+std::optional<GlesOut> TranslateCore(const CodeRecord* codes[2], const Params* params[2], const Value& vsProg,
+                                     const Value& psProg, const std::map<int64_t, std::string>& names,
+                                     std::string* error, std::string* notes) {
   std::vector<uint8_t> dxbc[2];
   ShaderXlat::Reflection tables[2];  // Unity's, before CompleteReflection's stand-ins
   std::vector<uint8_t> raws[2];
-  std::optional<CodeRecord> vsRecord;
-  const uint64_t codes[2] = {vsCode, psCode}, paramIdx[2] = {vsParams, psParams};
   const Value* progs[2] = {&vsProg, &psProg};
   for (int s = 0; s < 2; ++s) {
-    const auto codeRec = Record(dx, codes[s]);
-    const auto paramRec = Record(dx, paramIdx[s]);
-    if (!codeRec || !paramRec) { *error = "blob index out of range"; return std::nullopt; }
-    const auto code = ReadCode(*codeRec);
-    if (!code) { *error = "malformed code record"; return std::nullopt; }
-    if (s == 0) vsRecord = code;
-    const auto params = ReadParams(*paramRec, error);
-    if (!params) return std::nullopt;
-    tables[s] = ReflectionOf(*params, *progs[s], names);
-    raws[s] = StripUnityHeader(code->code);
+    tables[s] = ReflectionOf(*params[s], *progs[s], names);
+    raws[s] = StripUnityHeader(codes[s]->code);
   }
   // A uniform block both stages use must have the same members in both, or the GLSL program does
   // not link ("Field numbers of uniform block 'UnityPerCamera' differ", TextMeshPro/Distance
@@ -643,8 +677,192 @@ std::optional<Pair> TranslatePair(const Segments& dx, uint64_t vsCode, uint64_t 
       ubos.push_back({b.name, src.size, src.vars, b.binding, src.structs});
     }
   }
-  return Pair {CodeRecordBytes(program->source, *vsRecord), ParamsRecordBytes(globals, globalsSize, ubos,
-                                                                               program->textures)};
+  return GlesOut {program->source, globals, globalsSize, ubos, program->textures};
+}
+
+std::optional<Pair> TranslatePair(const Segments& dx, uint64_t vsCode, uint64_t vsParams,
+                                  uint64_t psCode, uint64_t psParams, const Value& vsProg, const Value& psProg,
+                                  const std::map<int64_t, std::string>& names, std::string* error,
+                                  std::string* notes) {
+  CodeRecord code[2];
+  Params params[2];
+  const uint64_t codes[2] = {vsCode, psCode}, paramIdx[2] = {vsParams, psParams};
+  for (int s = 0; s < 2; ++s) {
+    const auto codeRec = Record(dx, codes[s]);
+    const auto paramRec = Record(dx, paramIdx[s]);
+    if (!codeRec || !paramRec) { *error = "blob index out of range"; return std::nullopt; }
+    const auto c = ReadCode(*codeRec);
+    if (!c) { *error = "malformed code record"; return std::nullopt; }
+    code[s] = *c;
+    const auto p = ReadParams(*paramRec, error);
+    if (!p) return std::nullopt;
+    params[s] = *p;
+  }
+  const CodeRecord* cs[2] = {&code[0], &code[1]};
+  const Params* ps[2] = {&params[0], &params[1]};
+  const auto out = TranslateCore(cs, ps, vsProg, psProg, names, error, notes);
+  if (!out) return std::nullopt;
+  return Pair {CodeRecordBytes(out->source, code[0]), ParamsRecordBytes(out->globals, out->globalsSize, out->ubos, out->textures)};
+}
+
+// ---- Unity 2019 (M10) ------------------------------------------------------------------------
+// Records of version 201806140 carry the parameter tables after the code, and the shader's tree holds
+// them again per subprogram (SerializedSubProgram). As in Unity's own 2019.2 Android shaders, a GLES3
+// variant's vertex record has both stages' code and its fragment record is empty.
+
+constexpr int32_t kRecordVersion2019 = 201806140;
+
+void KeywordLists(Out& o, const std::vector<std::string>& global, const std::vector<std::string>& local) {
+  o.I32(static_cast<int32_t>(global.size()));
+  for (const auto& k : global) o.Bytes(k);
+  o.I32(static_cast<int32_t>(local.size()));
+  for (const auto& k : local) o.Bytes(k);
+}
+
+std::string Gles2019Record(const GlesOut& g, const Record2019& vs) {
+  Out o;
+  o.I32(kRecordVersion2019);
+  o.I32(kTypeGles3);
+  for (int i = 0; i < 4; ++i) o.I32(0);  // stats
+  KeywordLists(o, vs.code.keywords, vs.localKeywords);
+  o.Bytes(g.source);
+  o.I32(vs.code.sourceMap);
+  o.I32(0);  // no bind channels: GLSL attributes go by name
+  const std::string params = ParamsRecordBytes(g.globals, g.globalsSize, g.ubos, g.textures);
+  std::string out(o.b.begin(), o.b.end());
+  return out + params.substr(4);  // without the parameter record's version
+}
+
+std::string Empty2019Record(const Record2019& ps) {
+  Out o;
+  o.I32(kRecordVersion2019);
+  o.I32(kTypeGles3);
+  for (int i = 0; i < 4; ++i) o.I32(0);
+  KeywordLists(o, ps.code.keywords, ps.localKeywords);
+  o.Bytes("");
+  o.I32(0);  // source map
+  o.I32(0);  // bind channels
+  o.I32(1);  // one cbuffer: the empty base one
+  o.Bytes("");
+  o.I32(0);
+  o.I32(0);
+  o.I32(0);
+  o.I32(0);  // no bindings
+  return std::string(o.b.begin(), o.b.end());
+}
+
+// The pass's name table (m_NameIndices: name -> index), extended with names it does not have yet.
+class NameTable {
+public:
+  explicit NameTable(Value* map) : map_(map) {
+    if (map_) for (const auto& pair : map_->items) {
+      const int64_t i = pair.items[1].Int();
+      index_[pair.items[0].bytes] = i;
+      next_ = std::max(next_, i + 1);
+    }
+  }
+  int64_t Index(const std::string& name) {
+    if (const auto it = index_.find(name); it != index_.end()) return it->second;
+    const int64_t i = next_++;
+    index_[name] = i;
+    if (map_) {
+      Value e = TypeTree::NewElement(*map_);
+      e.items[0].bytes = name;
+      e.items[1].SetInt(i);
+      const auto at = std::lower_bound(map_->items.begin(), map_->items.end(), name,
+                                       [](const Value& v, const std::string& n) { return v.items[0].bytes < n; });
+      map_->items.insert(at, std::move(e));
+    }
+    return i;
+  }
+
+private:
+  Value* map_;
+  std::map<std::string, int64_t> index_;
+  int64_t next_ = 0;
+};
+
+void ClearParams(Value& entry) {
+  for (const char* key : {"m_VectorParams", "m_MatrixParams", "m_TextureParams", "m_BufferParams", "m_ConstantBuffers",
+                          "m_ConstantBufferBindings", "m_UAVParams", "m_Samplers"})
+    if (Value* v = entry.Field(key)) v->items.clear();
+  if (Value* ch = Path(entry, {"m_Channels", "m_Channels"})) ch->items.clear();
+}
+
+// A variable as a VectorParameter or MatrixParameter element of `vectors`/`matrices`.
+void AddVar(Value* vectors, Value* matrices, const Var& v, NameTable& names) {
+  Value* list = v.matrix ? matrices : vectors;
+  if (!list) return;
+  Value e = TypeTree::NewElement(*list);
+  e.Field("m_NameIndex")->SetInt(names.Index(v.name));
+  e.Field("m_Index")->SetInt(v.offset);
+  e.Field("m_ArraySize")->SetInt(v.arraySize);
+  e.Field("m_Type")->SetInt(v.type);
+  if (v.matrix) e.Field("m_RowCount")->SetInt(v.rows);
+  else e.Field("m_Dim")->SetInt(v.columns);
+  list->items.push_back(std::move(e));
+}
+
+void AddCBuffer(Value& entry, const std::string& name, int32_t size, const std::vector<Var>& vars,
+                const std::vector<StructVar>& structs, NameTable& names) {
+  Value* cbs = entry.Field("m_ConstantBuffers");
+  if (!cbs) return;
+  Value cb = TypeTree::NewElement(*cbs);
+  cb.Field("m_NameIndex")->SetInt(names.Index(name));
+  cb.Field("m_Size")->SetInt(size);
+  for (const auto& v : vars) AddVar(cb.Field("m_VectorParams"), cb.Field("m_MatrixParams"), v, names);
+  if (Value* sps = cb.Field("m_StructParams"))
+    for (const auto& st : structs) {
+      Value sp = TypeTree::NewElement(*sps);
+      sp.Field("m_NameIndex")->SetInt(names.Index(st.name));
+      sp.Field("m_Index")->SetInt(st.offset);
+      sp.Field("m_ArraySize")->SetInt(st.arraySize);
+      sp.Field("m_StructSize")->SetInt(st.size);
+      for (const auto& m : st.members) AddVar(sp.Field("m_VectorMembers"), sp.Field("m_MatrixMembers"), m, names);
+      sps->items.push_back(std::move(sp));
+    }
+  cbs->items.push_back(std::move(cb));
+}
+
+// The GLES3 tables in the subprogram's tree entry, matching its record.
+void SetTreeParams(Value& entry, const GlesOut& g, NameTable& names) {
+  ClearParams(entry);
+  if (!g.globals.empty()) AddCBuffer(entry, "$Globals", g.globalsSize, g.globals, {}, names);
+  for (const auto& u : g.ubos) {
+    AddCBuffer(entry, u.name, u.size, u.vars, u.structs, names);
+    if (Value* bindings = entry.Field("m_ConstantBufferBindings")) {
+      Value b = TypeTree::NewElement(*bindings);
+      b.Field("m_NameIndex")->SetInt(names.Index(u.name));
+      b.Field("m_Index")->SetInt(u.binding);
+      bindings->items.push_back(std::move(b));
+    }
+  }
+  if (Value* textures = entry.Field("m_TextureParams"))
+    for (const auto& t : g.textures) {
+      Value e = TypeTree::NewElement(*textures);
+      e.Field("m_NameIndex")->SetInt(names.Index(t.name));
+      e.Field("m_Index")->SetInt(t.unit);
+      e.Field("m_SamplerIndex")->SetInt(t.sampler);
+      e.Field("m_MultiSampled")->bits = t.multisampled ? 1 : 0;
+      const int dim = t.dim >= 0 && t.dim <= 6 ? t.dim : t.dim == 7 ? 6 : 2;  // HLSLCC_TEX_DIMENSION -> Unity's
+      e.Field("m_Dim")->SetInt(dim);
+      textures->items.push_back(std::move(e));
+    }
+}
+
+// A 2019 subprogram's variant key: its global and local keywords and its hardware tier.
+std::vector<int64_t> VariantKey(const Value& sp) {
+  std::vector<int64_t> k;
+  if (const Value* kw = sp.Field("m_GlobalKeywordIndices")) for (const auto& i : kw->items) k.push_back(int64_t(i.bits));
+  std::sort(k.begin(), k.end());
+  std::vector<int64_t> local;
+  if (const Value* kw = sp.Field("m_LocalKeywordIndices")) for (const auto& i : kw->items) local.push_back(int64_t(i.bits));
+  std::sort(local.begin(), local.end());
+  k.push_back(-1);
+  k.insert(k.end(), local.begin(), local.end());
+  k.push_back(-2);
+  if (const Value* tier = sp.Field("m_ShaderHardwareTier")) k.push_back(tier->Int());
+  return k;
 }
 
 } // namespace
@@ -714,6 +932,80 @@ std::vector<uint8_t> Lz4Literals(const std::vector<uint8_t>& data) {
   return out;
 }
 
+// One pass of a 2019 shader: a GLES3 vertex subprogram (both stages' code) and an empty fragment one for
+// each D3D11 vertex/pixel pair with the same keywords and tier. Variants that share their D3D11 records
+// (the tiers, mostly) share the GLES3 records too.
+void Add2019Pass(Value& pass, const Segments& dx, std::vector<std::string>& records, const std::string& name,
+                 Stats* stats, int& done, int& failed) {
+  std::map<int64_t, std::string> names;
+  if (const Value* map = pass.Field("m_NameIndices"))
+    for (const auto& pair : map->items) names[pair.items[1].Int()] = pair.items[0].bytes;
+  NameTable table(pass.Field("m_NameIndices"));
+  Value* vsp = pass.Field("progVertex");
+  Value* psp = pass.Field("progFragment");
+  Value* vsSubs = vsp ? vsp->Field("m_SubPrograms") : nullptr;
+  Value* psSubs = psp ? psp->Field("m_SubPrograms") : nullptr;
+  if (!vsSubs || !psSubs) return;
+  std::map<std::vector<int64_t>, size_t> psByKey;
+  for (size_t k = 0; k < psSubs->items.size(); ++k)
+    if (PlatformOf(psSubs->items[k].Field("m_GpuProgramType")->Int()) == kD3D11) psByKey[VariantKey(psSubs->items[k])] = k;
+  struct Made { uint64_t vs, ps; GlesOut out; };
+  std::map<std::pair<uint64_t, uint64_t>, Made> made;
+  std::vector<Value> addedVs, addedPs;
+  for (const auto& vsEntry : vsSubs->items) {
+    if (PlatformOf(vsEntry.Field("m_GpuProgramType")->Int()) != kD3D11) continue;
+    const auto ps = psByKey.find(VariantKey(vsEntry));
+    if (ps == psByKey.end()) continue;
+    const Value& psEntry = psSubs->items[ps->second];
+    const uint64_t vsBlob = vsEntry.Field("m_BlobIndex")->bits, psBlob = psEntry.Field("m_BlobIndex")->bits;
+    auto it = made.find({vsBlob, psBlob});
+    if (it == made.end()) {
+      std::string error, notes;
+      const auto vsRec = Record(dx, vsBlob, 8), psRec = Record(dx, psBlob, 8);
+      std::optional<Record2019> r[2];
+      if (vsRec && psRec) { r[0] = ReadRecord2019(*vsRec, &error); if (r[0]) r[1] = ReadRecord2019(*psRec, &error); }
+      else error = "blob index out of range";
+      std::optional<GlesOut> out;
+      if (r[0] && r[1]) {
+        const CodeRecord* cs[2] = {&r[0]->code, &r[1]->code};
+        const Params* pp[2] = {&r[0]->params, &r[1]->params};
+        out = TranslateCore(cs, pp, *vsp, *psp, names, &error, &notes);
+      }
+      for (auto& c : notes) if (c == '\n') c = ' ';
+      if (!notes.empty()) {
+        ++stats->standIns;
+        if (stats->progress && stats->standIns <= 5) stats->progress(name + ": stand-ins: " + notes);
+      }
+      if (!out) {
+        ++failed;
+        stats->log += name + ": not translated: " + error + "\n";
+        if (stats->progress && failed <= 3) stats->progress(name + ": not translated: " + error);
+        made[{vsBlob, psBlob}] = Made {UINT64_MAX, UINT64_MAX, {}};
+        continue;
+      }
+      records.push_back(Gles2019Record(*out, *r[0]));
+      const uint64_t vsIndex = records.size() - 1;
+      records.push_back(Empty2019Record(*r[1]));
+      it = made.emplace(std::make_pair(vsBlob, psBlob), Made {vsIndex, records.size() - 1, *out}).first;
+      ++done;
+    }
+    if (it->second.vs == UINT64_MAX) continue;
+    Value v = vsEntry;  // same keywords, tier and requirements
+    v.Field("m_BlobIndex")->bits = it->second.vs;
+    v.Field("m_GpuProgramType")->SetInt(kTypeGles3);
+    SetTreeParams(v, it->second.out, table);
+    addedVs.push_back(std::move(v));
+    Value f = psEntry;
+    f.Field("m_BlobIndex")->bits = it->second.ps;
+    f.Field("m_GpuProgramType")->SetInt(kTypeGles3);
+    ClearParams(f);
+    if (Value* sm = Path(f, {"m_Channels", "m_SourceMap"})) sm->SetInt(0);
+    addedPs.push_back(std::move(f));
+  }
+  vsSubs->items.insert(vsSubs->items.end(), addedVs.begin(), addedVs.end());
+  psSubs->items.insert(psSubs->items.end(), addedPs.begin(), addedPs.end());
+}
+
 bool AddGles3(Value& shader, bool replace, Stats* stats) {
   if (PlatformIndex(shader, kD3D11) < 0) return false;
   if (PlatformIndex(shader, kGles3x) >= 0) {
@@ -737,6 +1029,10 @@ bool AddGles3(Value& shader, bool replace, Stats* stats) {
     Value* passes = sub.Field("m_Passes");
     if (!passes) continue;
     for (auto& pass : passes->items) {
+      if (Path(pass, {"progVertex", "m_SubPrograms"})) {  // Unity 2019 (M10)
+        Add2019Pass(pass, *dx, records, name, stats, done, failed);
+        continue;
+      }
       std::map<int64_t, std::string> names;
       if (const Value* map = pass.Field("m_NameIndices"))
         for (const auto& pair : map->items) names[pair.items[1].Int()] = pair.items[0].bytes;
@@ -799,6 +1095,7 @@ bool AddGles3(Value& shader, bool replace, Stats* stats) {
   const int d3d = PlatformIndex(shader, kD3D11);
   const auto append = [&](const char* key, uint64_t v) {  // a copy of D3D11's entry with `v`
     Value* list = shader.Field(key);
+    if (!list) return;  // stageCounts: not before 2021.2
     Value item = list->items[size_t(d3d)];
     if (item.kind == Value::Kind::Vector) item.items.resize(1), item.items[0].bits = v;
     else item.bits = v;
@@ -824,7 +1121,7 @@ std::optional<std::vector<uint8_t>> ConvertFile(const uint8_t* data, size_t size
   if (!file) return std::nullopt;
   const TypeTree::Trees* trees = TypeTree::TreesFor(file->unityVersion);
   if (!trees) {
-    *error = "Unity " + file->unityVersion + ": only 2021.3 and 6000.3 files are known";
+    *error = "Unity " + file->unityVersion + ": only 2019.2, 2021.3, 2022.3 and 6000.3 files are known";
     return std::nullopt;
   }
   std::vector<UnityFile::Replacement> replacements;

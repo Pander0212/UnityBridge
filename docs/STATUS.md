@@ -2239,3 +2239,27 @@ that its host checks are done).
       (`SerializedSubProgram`), not in a parameter record in the blob as from 2021.2.
   - Next: read and write 2019's shader format: GLES3 records of version 201806140, and
     SerializedSubProgram entries with the parameters from HLSLcc's reflection.
+- **M10f (2026-11-29): shaders of Unity 2019.2 translated** (`engine/shader_gles3.cpp`).
+  - **The 2019 format**, read from the game's D3D11 data and from Unity's own 2019.2 Android shaders
+    (`unity default resources`, platform 9):
+    - a subprogram record (version 201806140) is 2021's code record plus a local keyword list, followed
+      by the source map, the bind channels (count, then pairs) and the parameter tables of a 2021.2+
+      parameter record, without that record's version;
+    - the shader's tree holds the same tables per subprogram (SerializedSubProgram);
+    - for GLES3, the vertex record carries both stages (`#ifdef VERTEX`/`FRAGMENT`) and the fragment
+      record is empty;
+    - one blob offset and length per platform; 8-byte record-table entries before 2019.3.
+  - **Code:**
+    - The translation core is shared (`TranslateCore`: Unity's tables, HLSLcc, the GLSL program and its
+      tables). The 2021+ path is unchanged around it.
+    - For 2019, `Add2019Pass` pairs D3D11 vertex/pixel subprograms by global and local keywords and
+      tier. It writes a GLES3 vertex record with the program and its tables, and an empty fragment record.
+    - It adds tree entries with the tables (`$Globals` and UBOs as constant buffers, UBO bindings,
+      textures) and extends the pass's name table with new names (`NameTable`).
+    - Variants sharing D3D11 records (the three tiers) share the GLES3 records.
+  - **Town of Temptation:** **2,044 GLES3 programs** over its four asset files (5 + 9 + 6 + 28 shaders).
+    Only 7 PostProcessing debug programs (Histogram, LightMeter: UAVs/compute) are not translated, as
+    before. UnityPy reads the converted files back: the GLES3 records (201806140, type 4), the vertex and
+    fragment entries, and the tables.
+  - All 6 host tests pass. Next: device integration of Mono mode (loader, the Mono DLL under FEX,
+    Unity 2019.2's player).

@@ -2076,3 +2076,13 @@ that its host checks are done).
   seeking, the formats, and decoding through a stand-in backend (format change first, presentation
   order, end of stream, flush). All 6 host tests pass.
 - **IPA run 129** (df9c9b0: NDK media API, VideoToolbox, buffer decode path) built.
+- **Run 129 on the device (2026-11-29): videos play** (confirmed by the user).
+  - The update teaser comes from a virtual APK descriptor, read into memory: `fd 48 +61625312`, 793,587
+    bytes, H.264 2268x976, 40 samples. Its AAC track is not listed yet. The codec gave 295 frames for the
+    looping clip.
+  - An overlay comes through the game's data source: H.264 1536x896, 150 samples, 5 s, 164 frames.
+  - No sample failed to decode. Unity opens each clip twice, first for 2 frames (probing), then to play.
+  - Still logged, and harmless now: `Could not find video decode shader pass RGBAExternal_To_RGBA`. That
+    is Unity's start-up check for the SurfaceTexture path, which is no longer used.
+  - Next for video: sound. That needs AAC decoding (AudioToolbox) as a second backend; then audio tracks
+    are listed.

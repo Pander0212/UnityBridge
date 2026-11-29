@@ -1939,3 +1939,4 @@ that its host checks are done).
   - Fix: the engine's glBindFramebuffer (interposed), when it binds the window (once a frame, for the copy
     to the screen), pops the thread's previous autorelease pool and pushes a new one. This is outside any
     GL call, where a run loop would drain.
+- **IPA run 121** (e8e3baa: autorelease pool on the GL thread) built.

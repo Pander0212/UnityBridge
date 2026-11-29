@@ -5,7 +5,7 @@
 // invokes managed code, reporting each step and every Win32 import Mono called that is not implemented.
 // Game files are only read from the paths given; nothing of them is kept.
 //
-// usage: ub-mono-probe <mono-2.0-bdwgc.dll> <Game_Data/Managed> <MonoBleedingEdge>
+// usage: ub-mono-probe <mono-2.0-bdwgc.dll> <Game_Data/Managed> <MonoBleedingEdge> [--shim]
 #include "loader/pe_image.h"
 #include "win32/hle.h"
 
@@ -26,6 +26,11 @@
 #include <vector>
 
 extern "C" void ub_win32_host_entry();
+
+#include "engine/mono_il2cpp.h"
+int RunShimTest(UnityBridge::Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
+                UnityBridge::MonoIl2cpp::GuestCall call, const std::string& managed, const std::string& mono,
+                const std::string& hostManaged);
 
 namespace {
 
@@ -74,6 +79,11 @@ uint64_t CallGuestNative(uintptr_t function, std::span<const uint64_t> arguments
 }
 
 Win32::Runtime* g_runtime = nullptr;
+
+uint64_t CallGuest8(uintptr_t function, const uint64_t (&a)[8]) {
+  using Fn = uint64_t(__attribute__((ms_abi)) *)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+  return reinterpret_cast<Fn>(function)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+}
 
 void ReportUnimplemented(const char* when) {
   const auto calls = g_runtime->UnimplementedCalls();
@@ -178,6 +188,13 @@ int main(int argc, char** argv) {
   };
   auto ptr = [](const std::string& s) { return reinterpret_cast<uint64_t>(s.c_str()); };
 
+  if (argc > 4 && std::string(argv[4]) == "--shim") {
+    // The il2cpp-over-Mono layer, driven like libunity drives il2cpp.
+    const int r = RunShimTest(runtime, [&image](std::string_view n) { return image.Export(n); }, &CallGuest8,
+                              WindowsPath(argv[2]), WindowsPath(argv[3]), argv[2]);
+    ReportUnimplemented("after the layer's checks");
+    std::_Exit(r);
+  }
   const std::string managed = WindowsPath(argv[2]);
   const std::string mbe = WindowsPath(argv[3]);
   const std::string lib = mbe + "\\lib", etc = mbe + "\\etc";

@@ -44,7 +44,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64
   add_test(NAME win32-host-test COMMAND win32-host-test ${UBTEST_DIR}/ubtest.dll)
 
   # M10: a Windows game's own Mono runtime on the host (local game files only; not a test).
-  add_executable(ub-mono-probe tools/mono_probe/main.cpp win32/host_entry_x64.S)
+  add_executable(ub-mono-probe tools/mono_probe/main.cpp tools/mono_probe/shim_test.cpp engine/mono_il2cpp.cpp win32/host_entry_x64.S)
   target_link_libraries(ub-mono-probe PRIVATE ub_win32)
   target_include_directories(ub-mono-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

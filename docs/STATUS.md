@@ -2180,3 +2180,28 @@ that its host checks are done).
     signature, from Mono, gives the argument kinds.
   - **Calls into managed code:** `il2cpp_runtime_invoke(method, obj, void** args, exc)` maps onto
     `mono_runtime_invoke` with the same argument convention.
+- **M10c (2026-11-29): the il2cpp-over-Mono layer, `engine/mono_il2cpp.{h,cpp}`.**
+  - It answers all 202 `il2cpp_*` names libunity 2019.2 asks for, from Mono's exports through a GuestCall
+    (the same shape as `Il2cppBridge`).
+  - Handles: Il2CppClass* is MonoClass*. Unity's Mono keeps the class userdata slot at
+    `mono_class_get_userdata_offset` (232 here), and `il2cpp_class_get_userdata_offset` reports it. A
+    MonoVTable* given as a class (an object's first word) is recognised by the domain at +16 and mapped to
+    its class.
+  - `il2cpp_init` starts the JIT (with `mono_set_dirs` and the assemblies path) and opens every assembly in
+    Managed, because il2cpp has them all loaded and Unity lists them. Image names are given in il2cpp's
+    form, "X.dll".
+  - Monitor wait/pulse go through managed Monitor methods. Liveness (UnloadUnusedAssets) uses Mono's own,
+    its callbacks routed through guest-callable stubs. Profiler, stack-frame and debugger functions are
+    no-ops.
+  - `ub-mono-probe <dll> <Managed> <MonoBleedingEdge> --shim` drives the layer as libunity would, against
+    the game's real Mono runtime: **31 of 31 checks pass**. Covered:
+    - 105 assemblies and 1,192 Assembly-CSharp classes;
+    - UnityEngine.Object (m_CachedPtr at 16, size 24), class userdata, MonoBehaviour's parent;
+    - Vector3 (a value type without references);
+    - strings (UTF-8 in, UTF-16 out), int[] (data at +32), String.Concat;
+    - boxing, StringBuilder (new, .ctor, instance calls), invoke_convert_args, gchandles;
+    - a managed FormatException returned and formatted;
+    - String.Empty static, type names, and a vtable used as a class.
+  - Win32: `GetLocaleInfoA`.
+  - Next: icall thunks. Mono calls libunity's icalls with the Win64 convention; argument kinds come from
+    the managed signature.

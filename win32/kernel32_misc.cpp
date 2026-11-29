@@ -78,6 +78,28 @@ uint64_t EnumSystemLocalesW(CallContext& c) {
   return kTrue;
 }
 
+const char16_t* LocaleText(DWORD type) {
+  switch (type) {
+  case 0x1: return u"0409";            // LOCALE_ILANGUAGE
+  case 0x2: return u"English (United States)";  // LOCALE_SLANGUAGE
+  case 0x3: return u"ENU";             // LOCALE_SABBREVLANGNAME
+  case 0xe: return u".";               // LOCALE_SDECIMAL
+  case 0xf: return u",";               // LOCALE_STHOUSAND
+  case 0x14: return u"$";              // LOCALE_SCURRENCY
+  case 0x1d: return u"/";              // LOCALE_SDATE
+  case 0x1e: return u":";              // LOCALE_STIME
+  case 0x1f: return u"M/d/yyyy";       // LOCALE_SSHORTDATE
+  case 0x50: return u"-";              // LOCALE_SNEGATIVESIGN
+  case 0x59: return u"en";             // LOCALE_SISO639LANGNAME
+  case 0x5a: return u"US";             // LOCALE_SISO3166CTRYNAME
+  case 0x5c: return u"en-US";          // LOCALE_SNAME
+  case 0x1001: return u"English";      // LOCALE_SENGLISHLANGUAGENAME
+  case 0x1002: return u"United States";  // LOCALE_SENGLISHCOUNTRYNAME
+  case 0x1004: return u"65001";        // LOCALE_IDEFAULTANSICODEPAGE
+  default: return nullptr;
+  }
+}
+
 uint64_t GetLocaleInfoW(CallContext& c) {
   constexpr DWORD LOCALE_RETURN_NUMBER = 0x20000000u, LOCALE_NOUSEROVERRIDE = 0x80000000u;
   const auto type = static_cast<DWORD>(c.Arg(1)) & ~(LOCALE_RETURN_NUMBER | LOCALE_NOUSEROVERRIDE);
@@ -97,31 +119,28 @@ uint64_t GetLocaleInfoW(CallContext& c) {
     Store<DWORD>(c.Arg(2), value);
     return 2;
   }
-  const char16_t* text;
-  switch (type) {
-  case 0x1: text = u"0409"; break;            // LOCALE_ILANGUAGE
-  case 0x2: text = u"English (United States)"; break;  // LOCALE_SLANGUAGE
-  case 0x3: text = u"ENU"; break;             // LOCALE_SABBREVLANGNAME
-  case 0xe: text = u"."; break;               // LOCALE_SDECIMAL
-  case 0xf: text = u","; break;               // LOCALE_STHOUSAND
-  case 0x14: text = u"$"; break;              // LOCALE_SCURRENCY
-  case 0x1d: text = u"/"; break;              // LOCALE_SDATE
-  case 0x1e: text = u":"; break;              // LOCALE_STIME
-  case 0x1f: text = u"M/d/yyyy"; break;       // LOCALE_SSHORTDATE
-  case 0x50: text = u"-"; break;              // LOCALE_SNEGATIVESIGN
-  case 0x59: text = u"en"; break;             // LOCALE_SISO639LANGNAME
-  case 0x5a: text = u"US"; break;             // LOCALE_SISO3166CTRYNAME
-  case 0x5c: text = u"en-US"; break;          // LOCALE_SNAME
-  case 0x1001: text = u"English"; break;      // LOCALE_SENGLISHLANGUAGENAME
-  case 0x1002: text = u"United States"; break;  // LOCALE_SENGLISHCOUNTRYNAME
-  case 0x1004: text = u"65001"; break;        // LOCALE_IDEFAULTANSICODEPAGE
-  default: return SetError(ERROR_INVALID_FLAGS, 0);
-  }
+  const char16_t* text = LocaleText(type);
+  if (text == nullptr) return SetError(ERROR_INVALID_FLAGS, 0);
   const std::u16string_view value(text);
   if (size == 0) return value.size() + 1;
   if (static_cast<size_t>(size) <= value.size()) return SetError(ERROR_INSUFFICIENT_BUFFER, 0);
   std::memcpy(out, value.data(), value.size() * 2);
   out[value.size()] = 0;
+  return value.size() + 1;
+}
+
+// GetLocaleInfoA: the same answers in the ANSI code page (UTF-8; all of them are ASCII). M10: Mono.
+uint64_t GetLocaleInfoA(CallContext& c) {
+  constexpr DWORD LOCALE_RETURN_NUMBER = 0x20000000u, LOCALE_NOUSEROVERRIDE = 0x80000000u;
+  if (static_cast<DWORD>(c.Arg(1)) & LOCALE_RETURN_NUMBER) return GetLocaleInfoW(c);
+  const char16_t* text = LocaleText(static_cast<DWORD>(c.Arg(1)) & ~(LOCALE_RETURN_NUMBER | LOCALE_NOUSEROVERRIDE));
+  if (text == nullptr) return SetError(ERROR_INVALID_FLAGS, 0);
+  std::string value;
+  for (const char16_t* p = text; *p; ++p) value += static_cast<char>(*p);
+  const auto size = static_cast<int32_t>(c.Arg(3));
+  if (size == 0) return value.size() + 1;
+  if (static_cast<size_t>(size) <= value.size()) return SetError(ERROR_INSUFFICIENT_BUFFER, 0);
+  std::memcpy(c.Ptr<char>(2), value.c_str(), value.size() + 1);
   return value.size() + 1;
 }
 
@@ -397,7 +416,7 @@ void RegisterKernel32Misc(std::vector<Function>& out) {
   const std::string k = "kernel32.dll";
 #define UB_FN(name) out.push_back({k, #name, &name})
   UB_FN(GetUserDefaultLCID); UB_FN(GetThreadLocale); UB_FN(IsValidLocale); UB_FN(EnumSystemLocalesW);
-  UB_FN(GetLocaleInfoW); UB_FN(GetCPInfo); UB_FN(LCMapStringW); UB_FN(LCMapStringEx); UB_FN(CompareStringW);
+  UB_FN(GetLocaleInfoW); UB_FN(GetLocaleInfoA); UB_FN(GetCPInfo); UB_FN(LCMapStringW); UB_FN(LCMapStringEx); UB_FN(CompareStringW);
   UB_FN(GetStringTypeW);
   UB_FN(GetUserDefaultLocaleName); UB_FN(IsValidLocaleName);
   out.push_back({k, "GetLocaleInfoEx", &GetLocaleInfoW});  // same layout from LCType on; en-US

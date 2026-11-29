@@ -1784,3 +1784,14 @@ that its host checks are done).
       rules), viewport/scissor rectangles inside render targets, culling (EXT_clip_control flips the
       front face along with y, by its spec).
 - **IPA run 107** (390cb59: D3D render target conventions) built successfully.
+- **Run 107 on the device (2026-11-29): colours right, the whole frame upside down, 6 FPS.**
+  - The patch took (`D3D conventions: on`, glClipControlEXT found). The scene's colours are correct now:
+    wood, walls, the character.
+  - But the whole frame, the UI included, is flipped vertically, and the main character is partly
+    see-through. Unity's GLES device draws the frame into a framebuffer object of its own (its back
+    buffer) and blits that to the window. To Unity that object is the screen: no inverted projection.
+    The upper-left origin turned everything drawn into it upside down, and the facing of what was drawn
+    there too.
+  - Fix: the engine's `glBlitFramebuffer` (interposed) recognises the framebuffer that is blitted to
+    framebuffer 0 as the back buffer. From then on it is drawn with the lower-left origin, like the window.
+    The first blits are logged (source, target, rectangles).

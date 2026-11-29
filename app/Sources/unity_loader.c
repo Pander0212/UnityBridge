@@ -227,10 +227,39 @@ static bool g_d3d_conventions;
 static void (*r_glBindFramebuffer)(unsigned, unsigned);
 static void (*p_glClipControl)(unsigned, unsigned);
 static int g_clip_upper = -1;
+// Run 107: the whole frame, UI included, upside down. Unity's GLES device draws the frame into a
+// framebuffer object of its own and blits that to the window at the end; that object is the screen to
+// Unity (no inverted projection), so it keeps the lower-left origin too. It is recognised by that
+// blit (read framebuffer -> framebuffer 0) and from then on treated like framebuffer 0.
+static unsigned g_draw_fbo, g_read_fbo, g_screen_fbo;
+static void (*r_glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned, unsigned);
+
+static void apply_clip_origin(void)
+{
+    if (!g_d3d_conventions || !p_glClipControl) return;
+    const int upper = g_draw_fbo != 0 && g_draw_fbo != g_screen_fbo;
+    if (upper == g_clip_upper) return;
+    p_glClipControl(upper ? 0x8CA2 /* GL_UPPER_LEFT */ : 0x8CA1 /* GL_LOWER_LEFT */, 0x935E /* GL_NEGATIVE_ONE_TO_ONE */);
+    g_clip_upper = upper;
+}
+
+static void w_glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1, unsigned mask, unsigned filter)
+{
+    static atomic_int said;
+    if (g_draw_fbo == 0 && g_read_fbo != 0 && g_read_fbo != g_screen_fbo) {
+        line("gl: framebuffer %u is blitted to the window: Unity's back buffer, drawn with the lower-left origin from now on", g_read_fbo);
+        g_screen_fbo = g_read_fbo;
+    }
+    if (atomic_fetch_add(&said, 1) < 6)
+        line("gl: glBlitFramebuffer %u -> %u (%d,%d %d,%d -> %d,%d %d,%d) mask %#x", g_read_fbo, g_draw_fbo, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask);
+    r_glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
 
 static void w_glBindFramebuffer(unsigned target, unsigned fb)
 {
     r_glBindFramebuffer(target, fb);
+    if (target == 0x8D40 /* GL_FRAMEBUFFER */ || target == 0x8CA8 /* GL_READ_FRAMEBUFFER */) g_read_fbo = fb;
+    if (target == 0x8D40 || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) g_draw_fbo = fb;
     if (!g_d3d_conventions || (target != 0x8D40 /* GL_FRAMEBUFFER */ && target != 0x8CA9 /* GL_DRAW_FRAMEBUFFER */)) return;
     if (!p_glClipControl && g_bionic_dlsym) {
         p_glClipControl = (void (*)(unsigned, unsigned))g_bionic_dlsym(g_gl_handle, "glClipControlEXT");
@@ -238,10 +267,7 @@ static void w_glBindFramebuffer(unsigned target, unsigned fb)
         if (!p_glClipControl) g_d3d_conventions = false;
         if (!p_glClipControl) return;
     }
-    const int upper = fb != 0;
-    if (upper == g_clip_upper) return;
-    p_glClipControl(upper ? 0x8CA2 /* GL_UPPER_LEFT */ : 0x8CA1 /* GL_LOWER_LEFT */, 0x935E /* GL_NEGATIVE_ONE_TO_ONE */);
-    g_clip_upper = upper;
+    apply_clip_origin();
 }
 
 // The flag's store in libunity, rewritten to store 0. Only when the instruction is the one expected
@@ -281,6 +307,10 @@ static void *ub_dlsym(void *handle, const char *name)
         g_gl_handle = handle;
         r_glGetInternalformativ = (void (*)(unsigned, unsigned, unsigned, int, int *))r;
         return (void *)w_glGetInternalformativ;
+    }
+    if (r && name && !strcmp(name, "glBlitFramebuffer")) {
+        r_glBlitFramebuffer = (void (*)(int, int, int, int, int, int, int, int, unsigned, unsigned))r;
+        return (void *)w_glBlitFramebuffer;
     }
     if (r && name && !strcmp(name, "glBindFramebuffer")) {
         if (!g_gl_handle) g_gl_handle = handle;

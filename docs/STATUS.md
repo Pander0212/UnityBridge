@@ -1915,3 +1915,4 @@ that its host checks are done).
     - (2) SuspendThread/ResumeThread time the stop from the first suspension to the last resumption and log
       pauses over 30 ms (`world stopped for N ms`), to confirm the GC.
     - (3) The quality hook also turns 2x MSAA off (QualitySettings.antiAliasing, icall 976).
+- **IPA run 119** (37c860d: IntegerOnly calls, GC pause log, MSAA off) built.

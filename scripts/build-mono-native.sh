@@ -79,9 +79,6 @@ case "$TARGET" in
     export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
     export CXX="$(xcrun -sdk iphoneos -f clang++) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
     export CPP="$CC -E" CXXCPP="$CXX -E"
-    # mono-threads-mach-helper.c calls objc_msgSend with arguments; the SDK declares it without them
-    # unless asked for the old (variadic) declaration.
-    EXTRA_CFLAGS="-DOBJC_OLD_DISPATCH_PROTOTYPES=1"
     # As Unity's own iOS runtime: TLS through pthread keys, no sigaltstack, no shared handles, no
     # executables (only the library), no COM.
     # The answers to configure's run tests, which cannot run when cross compiling (Unity's build.pl).

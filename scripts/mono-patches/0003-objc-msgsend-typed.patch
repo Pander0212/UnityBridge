@@ -1,0 +1,67 @@
+UnityBridge M11: Xcode 26's iOS SDK declares objc_msgSend and objc_msgSendSuper without parameters on arm64
+(OBJC_OLD_DISPATCH_PROTOTYPES is unavailable there), so the untyped calls in mono-threads-mach-helper.c do
+not compile; they go through typed function pointers instead.
+
+diff --git a/mono/utils/mono-threads-mach-helper.c b/mono/utils/mono-threads-mach-helper.c
+--- a/mono/utils/mono-threads-mach-helper.c
++++ b/mono/utils/mono-threads-mach-helper.c
+@@ -18,6 +18,13 @@
+ #include <mono/utils/mono-compiler.h>
+ 
+ /*
++ * UnityBridge (M11): the iOS SDK declares objc_msgSend and objc_msgSendSuper without parameters on arm64
++ * (OBJC_OLD_DISPATCH_PROTOTYPES is not available there); calls go through typed function pointers.
++ */
++#define UB_MSG(o, s) (((id (*)(id, SEL)) objc_msgSend) ((id)(o), (s)))
++#define UB_MSG_SUPER(sup, s) (((void (*)(struct objc_super *, SEL)) objc_msgSendSuper) ((sup), (s)))
++
++/*
+  * We cannot include mono-threads.h as this includes io-layer internal types
+  * which conflicts with objc.
+  * Hence the hack here.
+@@ -58,7 +65,7 @@
+ 	struct objc_super super;
+ 	super.receiver = self;
+ 	super.class = nsobject;
+-	objc_msgSendSuper (&super, dealloc);
++	UB_MSG_SUPER (&super, dealloc);
+ 
+ 	mono_thread_info_detach ();
+ }
+@@ -78,16 +85,16 @@
+ 	id (*id_objc_msgSend_id)(id, SEL, id) = (id (*)(id, SEL, id)) objc_msgSend;
+ 	void (*objc_msgSend_id_id)(id, SEL, id, id) = (void (*)(id, SEL, id, id)) objc_msgSend;
+ 
+-	cur = objc_msgSend ((id)nsthread, currentThread);
++	cur = UB_MSG ((id)nsthread, currentThread);
+ 	if (!cur)
+ 		return;
+-	dict = objc_msgSend (cur, threadDictionary);
++	dict = UB_MSG (cur, threadDictionary);
+ 	if (dict && id_objc_msgSend_id (dict, objectForKey, mono_dead_letter_key) == nil) {
+-		id value = objc_msgSend (objc_msgSend ((id)mono_dead_letter_class, alloc), init);
++		id value = UB_MSG (UB_MSG ((id)mono_dead_letter_class, alloc), init);
+ 
+ 		objc_msgSend_id_id (dict, setObjectForKey, value, mono_dead_letter_key);
+ 
+-		objc_msgSend (value, release);
++		UB_MSG (value, release);
+ 	}
+ }
+ 
+@@ -120,12 +127,12 @@
+ 	objc_registerClassPair (mono_dead_letter_class);
+ 
+ 	// create the dict key
+-	pool = objc_msgSend (objc_msgSend (nsautoreleasepool, alloc), init);
++	pool = UB_MSG (UB_MSG (nsautoreleasepool, alloc), init);
+ 
+ 	id (*objc_msgSend_char)(id, SEL, const char*) = (id (*)(id, SEL, const char*)) objc_msgSend;
+ 	mono_dead_letter_key = objc_msgSend_char (nsstring, stringWithUTF8String, "mono-dead-letter");
+ 
+-	objc_msgSend (mono_dead_letter_key, retain);
+-	objc_msgSend (pool, release);
++	UB_MSG (mono_dead_letter_key, retain);
++	UB_MSG (pool, release);
+ }
+ #endif

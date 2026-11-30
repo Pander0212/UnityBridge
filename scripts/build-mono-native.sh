@@ -98,13 +98,16 @@ if [ ! -f config.status ]; then
     --with-mcs-docs=no --prefix="$WORK/$TARGET/inst" --disable-parallel-mark --with-sigaltstack=no \
     $([ "$TARGET" = ios ] || echo --enable-minimal=shared_perfcounters) > configure.log 2>&1
 fi
-# Mono's old in-tree libgc (mono-boehm) is not configured for aarch64; libmonobdwgc uses external/bdwgc.
-if [ -d libgc ]; then make -j"$JOBS" -C libgc > libgc.log 2>&1; fi
+# Mono's old in-tree libgc (mono-boehm) is not configured for aarch64, and Xcode 26's clang rejects it;
+# libmonobdwgc uses external/bdwgc.
+if [ -d libgc ] && [ "$TARGET" != ios ]; then make -j"$JOBS" -C libgc > libgc.log 2>&1; fi
 make -j"$JOBS" -C external/bdwgc CFLAGS="$CFLAGS_COMMON" > bdwgc.log 2>&1
-# The runtime and the mono executables (mono/profiler's tools need a zlib the cross sysroot lacks).
 # Logs: <work dir>/<target>/*.log.
 : > mono.log
-for d in eglib arch utils sgen metadata mini; do make -j"$JOBS" -C mono/$d >> mono.log 2>&1; done
+for d in eglib arch utils sgen metadata; do make -j"$JOBS" -C mono/$d >> mono.log 2>&1; done
+# Only the Boehm (bdwgc) runtime library: its generated headers first, then the library.
+make -C mono/mini version.h "$(sed -n 's/^arch_built = //p' mono/mini/Makefile)" >> mono.log 2>&1
+make -j"$JOBS" -C mono/mini libmonobdwgc-2.0.la >> mono.log 2>&1
 if [ "$TARGET" = ios ]; then
   cp mono/mini/.libs/libmonobdwgc-2.0.1.dylib "$WORK/libmonobdwgc-2.0.dylib" 2>/dev/null ||
     cp "$(ls mono/mini/.libs/libmonobdwgc-2.0*.dylib | head -1)" "$WORK/libmonobdwgc-2.0.dylib"

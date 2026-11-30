@@ -491,7 +491,16 @@ struct IcallStats { size_t registered = 0, absent = 0, failed = 0; } g_icallStat
 void RegisterIcallThunk(const char* name, void* fn) {
   // Unity's JNI PlayerPrefs leak under Husk (M8): the native ones take their place here too.
   if (void* native = PlayerPrefs::Replacement(name)) fn = native;
-  if (g_config.native) {  // Mono calls the function with this machine's own convention
+  if (g_config.native) {  // Mono calls the function directly
+#if defined(__aarch64__) && defined(__APPLE__)
+    // libunity is an Android library: AAPCS64, not Apple's arm64 convention (scripts/mono-patches/0002).
+    static const uintptr_t aapcs = Export("mono_add_internal_call_aapcs");
+    if (aapcs) {
+      Call(aapcs, {U(name), U(fn)});
+      ++g_icallStats.registered;
+      return;
+    }
+#endif
     M(mono_add_internal_call, U(name), U(fn));
     ++g_icallStats.registered;
     return;

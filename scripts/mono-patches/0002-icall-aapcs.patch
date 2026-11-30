@@ -1,0 +1,115 @@
+UnityBridge M11: InternalCalls of an Android library (libunity under Husk on iOS) follow the standard
+AAPCS64, while Mono's arm64 JIT on iOS uses Apple's convention, which packs stack arguments by their size
+(the two differ once arguments go on the stack). mono_add_internal_call_aapcs (name, func) registers an
+InternalCall like mono_add_internal_call and marks the function; its managed-to-native wrapper's signature
+then carries MONO_CALL_FASTCALL, and the arm64 call info (per call now, CallInfo.apple_abi) lays out such
+a call with AAPCS64's 8-byte stack slots. Other calls, and other architectures, do not change.
+
+diff --git a/mono/metadata/icall.c b/mono/metadata/icall.c
+--- a/mono/metadata/icall.c
++++ b/mono/metadata/icall.c
+@@ -8182,6 +8182,36 @@
+ 	mono_icall_unlock ();
+ }
+ 
++/*
++ * UnityBridge (M11): InternalCalls of a library built for Android (libunity under Husk on iOS) follow the
++ * standard AAPCS64, not Apple's arm64 convention, which packs stack arguments by their size. Mono's
++ * wrappers call the functions registered here with AAPCS64 stack slots (arm64; elsewhere no change).
++ */
++static GHashTable *aapcs_icalls;
++
++MONO_API void
++mono_add_internal_call_aapcs (const char *name, gconstpointer method)
++{
++	mono_icall_lock ();
++	g_hash_table_insert (icall_hash, g_strdup (name), (gpointer) method);
++	if (!aapcs_icalls)
++		aapcs_icalls = g_hash_table_new (NULL, NULL);
++	g_hash_table_insert (aapcs_icalls, (gpointer) method, (gpointer) method);
++	mono_icall_unlock ();
++}
++
++gboolean
++mono_icall_is_aapcs (gconstpointer method)
++{
++	gboolean res;
++	if (!aapcs_icalls)
++		return FALSE;
++	mono_icall_lock ();
++	res = g_hash_table_lookup (aapcs_icalls, method) != NULL;
++	mono_icall_unlock ();
++	return res;
++}
++
+ #ifndef DISABLE_ICALL_TABLES
+ 
+ #ifdef HAVE_ARRAY_ELEM_INIT
+diff --git a/mono/metadata/marshal.c b/mono/metadata/marshal.c
+--- a/mono/metadata/marshal.c
++++ b/mono/metadata/marshal.c
+@@ -8122,6 +8122,13 @@
+ 		if (method->string_ctor)
+ 			csig->ret = &mono_defaults.string_class->byval_arg;
+ 
++		/* UnityBridge (M11): an AAPCS64 InternalCall (mono_add_internal_call_aapcs) */
++		{
++			extern gboolean mono_icall_is_aapcs (gconstpointer method);
++			if (mono_icall_is_aapcs (piinfo->addr))
++				csig->call_convention = MONO_CALL_FASTCALL;
++		}
++
+ #ifdef ENABLE_ILGEN
+ 		// FIXME:
+ 		MonoClass *handle_stack_mark_class;
+diff --git a/mono/mini/mini-arm64.h b/mono/mini/mini-arm64.h
+--- a/mono/mini/mini-arm64.h
++++ b/mono/mini/mini-arm64.h
+@@ -223,6 +223,8 @@
+ 	int nargs;
+ 	int gr, fr, stack_usage;
+ 	gboolean pinvoke;
++	/* Apple's convention for stack arguments (packed by size); FALSE: AAPCS64's 8-byte slots */
++	gboolean apple_abi;
+ 	ArgInfo ret;
+ 	ArgInfo sig_cookie;
+ 	ArgInfo args [1];
+diff --git a/mono/mini/mini-arm64.c b/mono/mini/mini-arm64.c
+--- a/mono/mini/mini-arm64.c
++++ b/mono/mini/mini-arm64.c
+@@ -1057,7 +1057,7 @@
+ {
+ 	if (cinfo->gr >= PARAM_REGS) {
+ 		ainfo->storage = ArgOnStack;
+-		if (ios_abi) {
++		if (cinfo->apple_abi) {
+ 			/* Assume size == align */
+ 			cinfo->stack_usage = ALIGN_TO (cinfo->stack_usage, size);
+ 			ainfo->offset = cinfo->stack_usage;
+@@ -1085,7 +1085,7 @@
+ 
+ 	if (cinfo->fr >= FP_PARAM_REGS) {
+ 		ainfo->storage = single ? ArgOnStackR4 : ArgOnStackR8;
+-		if (ios_abi) {
++		if (cinfo->apple_abi) {
+ 			cinfo->stack_usage = ALIGN_TO (cinfo->stack_usage, size);
+ 			ainfo->offset = cinfo->stack_usage;
+ 			ainfo->slot_size = size;
+@@ -1314,6 +1314,8 @@
+ 
+ 	cinfo->nargs = n;
+ 	cinfo->pinvoke = sig->pinvoke;
++	/* UnityBridge (M11): MONO_CALL_FASTCALL marks an AAPCS64 InternalCall (icall.c) */
++	cinfo->apple_abi = ios_abi && sig->call_convention != MONO_CALL_FASTCALL;
+ 
+ 	/* Return value */
+ 	add_param (cinfo, &cinfo->ret, sig->ret);
+@@ -1537,7 +1539,7 @@
+ 			continue;
+ 		}
+ 
+-		if (ios_abi && ainfo->storage == ArgOnStack) {
++		if (cinfo->apple_abi && ainfo->storage == ArgOnStack) {
+ 			guint8 *stack_arg = (guint8*)&(p->regs [PARAM_REGS + 1]) + ainfo->offset;
+ 			gboolean handled = TRUE;
+ 

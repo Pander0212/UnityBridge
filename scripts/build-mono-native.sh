@@ -20,6 +20,11 @@ on_error() {
   log=$(ls -t "$WORK"/*.log "$WORK"/*/*.log 2>/dev/null | head -1 || true)
   echo "build-mono-native.sh failed at line $1${log:+; the end of $log:}" >&2
   [ -n "$log" ] && tail -n 60 "$log" >&2
+  if [ -f "$WORK/${TARGET:-}/configure.log" ]; then
+    echo "--- the end of configure.log:" >&2
+    tail -n 8 "$WORK/$TARGET/configure.log" >&2
+  fi
+  return 0
 }
 trap 'on_error $LINENO' ERR
 
@@ -75,8 +80,11 @@ case "$TARGET" in
     export CPP="$CC -E" CXXCPP="$CXX -E"
     # As Unity's own iOS runtime: TLS through pthread keys, no sigaltstack, no shared handles, no
     # executables (only the library), no COM.
+    # The answers to configure's run tests, which cannot run when cross compiling (Unity's build.pl).
     HOST=(--host=aarch64-apple-darwin --with-tls=pthread --disable-shared-handles --disable-executables
-          --enable-minimal=shared_perfcounters,com)
+          --with-lazy-gc-thread-creation=yes --enable-dtrace=no --enable-minimal=shared_perfcounters,com
+          mono_cv_uscore=yes cv_mono_sizeof_sunpath=104 ac_cv_func_posix_getpwuid_r=yes
+          ac_cv_func_backtrace_symbols=no ac_cv_func_finite=no ac_cv_header_curses_h=no)
     ;;
   *) echo "unknown target $TARGET" >&2; exit 2 ;;
 esac

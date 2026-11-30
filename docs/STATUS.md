@@ -2322,3 +2322,20 @@ that its host checks are done).
   - Host check with a real second thread: NULL while unattached; after `il2cpp_thread_attach` it is
     current and makes strings.
 - **IPA run 139** (4dae509: il2cpp_thread_current on unattached threads) built.
+- **Run 139 on the device (2026-11-30): Town of Temptation's loading screen** (the user: shown, but
+  mirrored/flipped; a crash after it).
+  - Unity 2019.2 with Mono under FEX rendered: 185 frames in 5 s, 24 threads.
+  - **The crash:** a fatal Mach fault in FEX's JIT code, `stp x21, x0, [x25, #-16]!`, writing into a
+    guard page (prot 0). x25 is FEX's call-ret stack (REG_CALLRET_SP), the return-address stack it keeps
+    for guest call/ret. Mono's trampolines call without ever returning through ret, so the stack runs
+    down into its guard page.
+    - FEX's Windows frontends catch exactly this fault and reset the pointer
+      (`CallRetStack::HandleAccessViolation`).
+    - Now our Mach fault trampoline does the same:
+      `AetherPS4::Fex::ResetCallRetStackOnFault(faultAddr, ctx)`. If the fault is in the current FEX
+      thread's call-ret stack (or its guard pages), x25 is set back to base + size/4 and the same
+      instruction runs again. This is logged at most four times.
+  - **Orientation:** with the window drawn upper-left (2022.3's setting since run 108), 2019.2's frame
+    was upside down. 2022.3 copies its back buffer to the window with a draw; 2019.2 evidently draws the
+    frame to the window directly. With the 2019.2 patch, the window keeps GL's lower-left origin; render
+    targets stay upper-left.

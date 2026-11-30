@@ -32,6 +32,8 @@
 #if defined(__APPLE__)
 #include "core/fex/fex_guest_engine.h"
 
+#include <atomic>
+
 #include <csignal>
 #include <dlfcn.h>
 #include <os/proc.h>
@@ -393,6 +395,20 @@ struct ExcReply {
   }
   bool fixed = false;
   {
+    // M10: FEX's call-ret stack run into its guard page (Mono's trampolines call without returning):
+    // reset it and run the same instruction again.
+    ucontext_t cuc {};
+    cuc.uc_mcontext = &slot->mc;
+    cuc.uc_mcsize = sizeof(slot->mc);
+    if (AetherPS4::Fex::ResetCallRetStackOnFault(slot->faultAddr, &cuc)) {
+      fixed = true;
+      static std::atomic<int> resets {0};
+      if (resets.fetch_add(1) < 4) WriteStr("UB_FAULT call-ret stack ran into its guard page: reset (FEX's own remedy)\n");
+      slot->repeats = 0;
+      slot->lastPc = 0;
+    }
+  }
+  if (!fixed) {
     std::lock_guard lock {g_fixMutex};
     for (size_t i = 0; i < g_fixedCount; ++i) {
       // Patched already by another thread that faulted on the same instruction: FEX re-runs the

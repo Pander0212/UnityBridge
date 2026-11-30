@@ -1561,6 +1561,27 @@ void SignalSafeLog(const char* fmt, ...) noexcept {
   }
 }
 
+// UnityBridge (M10): FEX keeps a return-address stack for guest call/ret (x25 in JIT code). Code whose calls
+// do not come back through ret (Mono's trampolines) runs it down into its guard page. FEX's Windows
+// frontends catch that fault and point the stack back at its default spot (CallRetStack.h,
+// HandleAccessViolation); this does the same for a fault on the current thread's call-ret stack.
+bool ResetCallRetStackOnFault(std::uintptr_t faultAddress, void* rawContext) noexcept {
+#if defined(__aarch64__) && defined(__APPLE__)
+  auto* thread = ActiveFexExecution.Thread;
+  if (thread == nullptr || thread->CallRetStackBase == nullptr || rawContext == nullptr) return false;
+  const auto base = reinterpret_cast<std::uintptr_t>(thread->CallRetStackBase);
+  constexpr auto size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+  if (faultAddress < base - kRequiredPageSize || faultAddress >= base + size + kRequiredPageSize) return false;
+  auto* context = reinterpret_cast<ucontext_t*>(rawContext);
+  context->uc_mcontext->__ss.__x[25] = base + size / 4;  // REG_CALLRET_SP, as CallRetStack::Initialize sets it
+  return true;
+#else
+  (void)faultAddress;
+  (void)rawContext;
+  return false;
+#endif
+}
+
 bool HandleGuestSignal(int signal, siginfo_t* info, void* rawContext) noexcept {
   // Absolute minimal, unconditional entry marker: no va_args, no vsnprintf, no
   // buffer formatting -- a single hardcoded string literal and one write(2) call,

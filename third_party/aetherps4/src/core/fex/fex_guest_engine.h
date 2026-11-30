@@ -61,6 +61,9 @@ struct GuestRunResult final {
 
 #ifndef _WIN32
 bool HandleGuestSignal(int signal, siginfo_t* info, void* rawContext) noexcept;
+// UnityBridge (M10): a fault on the current guest thread's call-ret stack (its guard pages, after calls
+// that never returned through ret): resets the stack pointer (x25) in `rawContext` and returns true.
+bool ResetCallRetStackOnFault(std::uintptr_t faultAddress, void* rawContext) noexcept;
 // Narrow recovery for a fault whose PC lands exactly on the writable alias of a live JIT
 // code buffer instead of its executable alias (a distinct bug from the BUS_ADRALN case
 // HandleGuestSignal handles). Only engages for a plain instruction-fetch fault where the

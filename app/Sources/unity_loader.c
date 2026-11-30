@@ -234,7 +234,7 @@ static int g_clip_upper = -1;
 // Unity (no inverted projection), so it keeps the lower-left origin too. It is recognised by that
 // blit (read framebuffer -> framebuffer 0) and from then on treated like framebuffer 0.
 static unsigned g_draw_fbo, g_read_fbo, g_screen_fbo;
-static const bool g_window_upper_left = true;
+static bool g_window_upper_left = true;  // 2022.3; 2019.2: lower-left (see patch_uv_starts_at_top)
 static void (*r_glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned, unsigned);
 
 // Run 110: almost every object see-through. ANGLE's upper-left clip origin flips the winding of what
@@ -447,6 +447,11 @@ static void patch_uv_starts_at_top(tl_lib *unity)
         // orr w8, wzr, #1 at +0x76f93c before strb w8, [x19, #0xdc].
         g_d3d_conventions = patch_unity_insn(unity, UB_UNITY_UVTOP_STORE_2019_2, 0x320003e8u /* orr w8, wzr, #1 */,
                                              0x52800008u /* mov w8, #0 */, "D3D conventions (2019.2)");
+        // Run 139 (Town of Temptation, 2019.2): with the window upper-left as for 2022.3 the loading screen
+        // came out upside down. 2019.2 draws the frame to the window itself (2022.3 copies its back
+        // buffer there with a draw, run 108): the window keeps GL's lower-left origin, render targets
+        // stay upper-left.
+        if (g_d3d_conventions) g_window_upper_left = false;
     }
     line("D3D conventions: %s (GraphicsCaps.usesOpenGLTextureCoords = 0, render targets drawn upper-left)",
          g_d3d_conventions ? "on" : "off");

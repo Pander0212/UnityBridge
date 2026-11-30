@@ -2428,3 +2428,18 @@ that its host checks are done).
     tables; empty fragment record of 68 bytes like Unity's.
   - **Fix:** 2019 shaders get 8-byte entries; import version 18. The per-tier entries stay (they match
     Unity's own files). All 6 host tests pass.
+- **Run 146 on the device: images render** (the 8-byte record tables fixed the pink). About 12 FPS.
+  Videos do not play yet (2019.2: "video: left on Unity's SurfaceTexture path"; the 2022.3 decoder
+  patch does not apply).
+  - UnityMain: up to 84 % in FEX-translated x86 code. In a Mono game that is the game's JIT code and
+    Mono's own runtime (Boehm GC, marshalling). HeapAlloc/HeapFree run about 900k times each per
+    log interval.
+  - Ways to go faster, for the user to choose:
+    1. **Native arm64 Mono:** the game's code is IL, which needs no x86 at all. Unity's Mono fork,
+       built for arm64, would compile IL straight to arm64 (JIT memory from the same dual mapping
+       FEX uses). The il2cpp-over-Mono layer stays; only its calls become direct.
+    2. **il2cpp AOT on a computer:** run Unity 2019.2's il2cpp over the game's Managed DLLs, then
+       build a native arm64 libil2cpp.so. Fastest, like a real Android build, but it needs a build
+       step per game outside the iPhone.
+    3. **Small steps under FEX:** a guest-side fast path for HeapAlloc/HeapFree; FEX's x86 memory
+       ordering (TSO) relaxed for vectors/memcpy (an experiment, risky with threads).

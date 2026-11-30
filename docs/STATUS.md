@@ -2521,3 +2521,23 @@ that its host checks are done).
     - gnu99, and Mono's old libgc skipped (Xcode 26's clang rejects its K&R C);
     - only the `libmonobdwgc-2.0.la` target;
     - `OBJC_OLD_DISPATCH_PROTOTYPES` for `mono-threads-mach-helper.c`.
+- **M11, step 4: Unity's Mono for arm64 iOS builds in CI (IPA run 161).**
+  - **Fixes on the way**, each from a CI log:
+    - configure's cross answers;
+    - gnu99;
+    - Mono's old libgc and its runtime variant left out (only `libmonoruntimebdwgc.la` and
+      `libmonobdwgc-2.0.la`);
+    - typed `objc_msgSend`/`objc_msgSendSuper` and `objc_super.super_class` (patch 0003);
+    - no getentropy, fork, exec or system;
+    - Unity's iOS defines (`HOST_IOS`, `DISABLE_PROCESS_HANDLING`, `DISABLE_POLICY_EVIDENCE`; not
+      MONOTOUCH).
+  - **The result:** `libmonobdwgc-2.0.dylib`, 4.4 MB, 1,104 exported `mono_*` functions including
+    `mono_jit_set_code_region` and `mono_add_internal_call_aapcs`. It is in the IPA's Frameworks,
+    ad-hoc signed like ANGLE.
+    - It links only CoreFoundation, Foundation, libSystem, libiconv and libobjc. Its 321 undefined
+      symbols are all from those (checked by name: libc, pthread, mach, CF, objc, CommonCrypto MD5/SHA1).
+  - The aarch64-linux build from the same script passes the layer's checks under qemu, including the
+    23-argument icall with Apple's layout forced.
+  - The device loads it from `<app>/Frameworks/libmonobdwgc-2.0.dylib` (`_NSGetExecutablePath`). The
+    probe.log then shows "Mono: native arm64 Mono, JIT code executed at ..., written at ...". Without it,
+    or with `UB_MONO_FEX`, it uses FEX as before.

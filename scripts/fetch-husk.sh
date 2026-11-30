@@ -70,3 +70,50 @@ if "UnityBridge: MAX_INTERPOSE" not in s:
     open(p, "w").write(s)
     print("Husk patched: MAX_INTERPOSE 128")
 PY
+
+#  - husk-tl-ld.c, x18_rewrite, `br x18`: the stub jumped through x17, clobbering it. Android code keeps
+#    values for the target in x17 across such a jump (libunity 2019.2's mecanim::CreateValueArrayMask:
+#    `add x18, x17, x15; mov x17, x19; br x18`, run 140: the case then incremented a counter at the branch
+#    target's address). The jump register is now one the instructions before the branch (back to the
+#    previous branch, at most 16) did not write: x16 first, then x17, x15...
+python3 - "$SRC/src/translation-layer-next/husk-tl-ld.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+if "UnityBridge: br x18 scratch" not in s:
+    old = """    } else if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u) {                       /* br x18 */
+        EMIT(e_stur(16, -16));
+        EMIT_SLOT_ADDR(17, 16);
+        EMIT(e_ldr0(17, 17));
+        EMIT(e_ldur(16, -16));
+        EMIT(0xD61F0000u | (17u << 5));
+"""
+    new = """    } else if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u) {                       /* br x18 */
+        /* UnityBridge: br x18 scratch. The jump goes through a register the code before the branch did not
+         * just write (a value set for the target must survive): the destination fields of the instructions back
+         * to the previous branch, at most 16, are taken as written. */
+        uint32_t written = 0;
+        for (int k = 1; k <= 16; k++) {
+            const uint32_t *prev = site_rw - k;
+            if ((const uint8_t *)prev < (const uint8_t *)site_rw - (pc - L->rx)) break;
+            const uint32_t w = *prev;
+            if ((w & 0x7C000000u) == 0x14000000u || (w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u ||
+                (w & 0x7E000000u) == 0x36000000u || (w & 0xFE1F0000u) == 0xD61F0000u) break;   /* b/bl, b.cond, cb(n)z, tb(n)z, br/blr/ret */
+            written |= 1u << (w & 31u);
+            if ((w & 0x3A000000u) == 0x28000000u && (w & (1u << 22))) written |= 1u << ((w >> 10) & 31u);  /* ldp: Rt2 too */
+        }
+        unsigned J = pick_scratch(written, 18);
+        if (!J) J = 17;
+        const unsigned U = J == 16 ? 17 : 16;
+        EMIT(e_stur(U, -16));
+        EMIT_SLOT_ADDR(J, U);
+        EMIT(e_ldr0(J, J));
+        EMIT(e_ldur(U, -16));
+        EMIT(0xD61F0000u | (J << 5));
+"""
+    if s.count(old) != 1:
+        sys.exit("husk-tl-ld.c: br x18 stub not found once; Husk changed")
+    s = s.replace(old, new)
+    open(p, "w").write(s)
+    print("Husk patched: br x18 scratch")
+PY

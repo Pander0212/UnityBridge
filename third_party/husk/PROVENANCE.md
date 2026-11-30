@@ -28,3 +28,7 @@ Nothing from Husk's app (Swift UI, QEMU, ANGLE, the JIT helper) is used.
 - `husk-tl-egl.c`, `w_eglCreateContext`: with `TL_EGL_NO_ERROR` set, the context is requested with
   `EGL_CONTEXT_OPENGL_NO_ERROR_KHR` (ANGLE skips per-call validation); if ANGLE refuses it, the original
   request is made.
+- `husk-tl-ld.c`, `MAX_INTERPOSE`: 8 -> 128 (M9/M10: the NDK media API and more are interposed).
+- `husk-tl-ld.c`, `x18_rewrite`, `br x18`: the stub jumps through a register the instructions before the
+  branch did not just write (x16 first), instead of always x17, which Android code may keep live for the
+  target (libunity 2019.2's mecanim::CreateValueArrayMask, run 140).

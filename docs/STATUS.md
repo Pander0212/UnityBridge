@@ -2340,3 +2340,15 @@ that its host checks are done).
     frame to the window directly. With the 2019.2 patch, the window keeps GL's lower-left origin; render
     targets stay upper-left.
 - **IPA run 140** (9e28d70: call-ret stack reset, 2019.2 window origin) built.
+- **Run 140 on the device (2026-11-30): further again** (the user). The call-ret stack reset worked
+  (4 resets logged); 434 frames in 30 s.
+  - **The crash:** inside libunity, called by Mono through an icall thunk.
+    - The function is `mecanim::CreateValueArrayMask` (+0x18dc20). It wrote to `x17` = its own code
+      address (+0x18dc18) and incremented the instruction there (`b9400230` -> `b9400231`).
+    - The code before it is a jump table: `add x18, x17, x15; mov x17, x19; br x18`. The case expects
+      x17 = x19.
+    - **Husk's x18 rewrite** (iOS clobbers x18, so every instruction naming it goes to a stub on a
+      virtual x18) jumped for `br x18` **through x17**, overwriting the live value.
+  - Fix (`scripts/fetch-husk.sh`): the `br x18` stub jumps through a register the instructions before the
+    branch did not write (back to the previous branch, at most 16; x16 first, then x17, x15, ...). Here
+    that is x16, and x17 keeps x19.

@@ -2443,3 +2443,25 @@ that its host checks are done).
        step per game outside the iPhone.
     3. **Small steps under FEX:** a guest-side fast path for HeapAlloc/HeapFree; FEX's x86 memory
        ordering (TSO) relaxed for vectors/memcpy (an experiment, risky with threads).
+- **M11 (2026-11-30): native Mono instead of FEX, step 1 (host).** The user chose way 1.
+  - `scripts/build-mono-native.sh <dir>` builds Unity's Mono fork for this machine:
+    Unity-Technologies/mono at the unity-2019.2-mbe commit 0014187 (2020-03-04), with Unity's bdwgc and
+    libatomic_ops at the commits the tree pins. Only the runtime is built (`libmonobdwgc-2.0.so`); the
+    game brings its own class libraries. Nothing of it goes into the repository. Checked from an empty
+    folder: builds.
+  - The layer has a native mode (`Config::native`):
+    - host paths;
+    - direct calls (`MonoIl2cpp::NativeCall`) and callbacks as they are (`NativeCallbacks`);
+    - InternalCalls registered with `mono_add_internal_call` directly: no thunks, no derived
+      signatures, no Win32;
+    - an exception raised in an icall is Mono's own `mono_raise_exception`.
+  - `ub-mono-probe <libmonobdwgc-2.0.so> <Managed> <MonoBleedingEdge> --shim` runs the layer's checks
+    against it with Town of Temptation's Managed and MonoBleedingEdge: **all checks pass**:
+    - 105 assemblies, 1,192 classes;
+    - userdata offset 224 here (232 in the Windows DLL; the layer asks Mono for it);
+    - icalls with float/int/enum arguments, an exception raised inside an icall, a second thread.
+  - All 157 Mono functions the layer uses are exported by the native build.
+  - 200,000 runtime_invoke calls in 10.9 ms (0.05 µs each).
+  - All 6 host tests pass.
+  - Next: arm64. The same build for aarch64 Linux (cross gcc), run under qemu-user, with JIT code
+    written through a second, writable mapping as on iOS (patch to Mono's arm64 emitter).

@@ -136,7 +136,7 @@ uint64_t OpenAssemblyFile(const std::string& name) {
   if (file.find('\\') == std::string::npos && file.find('/') == std::string::npos) {
     if (file.size() < 4 || (file.compare(file.size() - 4, 4, ".dll") != 0 && file.compare(file.size() - 4, 4, ".exe") != 0))
       file += ".dll";
-    file = g_config.managedDir + "\\" + file;
+    file = g_config.managedDir + (g_config.native ? "/" : "\\") + file;
   }
   const uint64_t assembly = M(mono_domain_assembly_open, g_domain, U(file.c_str()));
   NoteAssembly(assembly);
@@ -145,7 +145,8 @@ uint64_t OpenAssemblyFile(const std::string& name) {
 
 int Init(const char* domainName) {
   if (g_domain) return 1;
-  const std::string lib = g_config.monoDir + "\\lib", etc = g_config.monoDir + "\\etc";
+  const char* sep = g_config.native ? "/" : "\\";
+  const std::string lib = g_config.monoDir + sep + "lib", etc = g_config.monoDir + sep + "etc";
   M(mono_set_dirs, U(lib.c_str()), U(etc.c_str()));
   M(mono_set_assemblies_path, U(g_config.managedDir.c_str()));
   M(mono_config_parse, 0);
@@ -490,6 +491,11 @@ struct IcallStats { size_t registered = 0, absent = 0, failed = 0; } g_icallStat
 void RegisterIcallThunk(const char* name, void* fn) {
   // Unity's JNI PlayerPrefs leak under Husk (M8): the native ones take their place here too.
   if (void* native = PlayerPrefs::Replacement(name)) fn = native;
+  if (g_config.native) {  // Mono calls the function with this machine's own convention
+    M(mono_add_internal_call, U(name), U(fn));
+    ++g_icallStats.registered;
+    return;
+  }
   std::string error;
   const auto sig = Il2cppIntercept::DeriveSignature(name, &error);
   if (!sig) {
@@ -769,6 +775,15 @@ MakeGuestCallback CallbacksFrom(void* win32Runtime) {
   };
 }
 
+MakeGuestCallback NativeCallbacks() {
+  return [](HostCallback cb, const char*) { return reinterpret_cast<uintptr_t>(cb); };
+}
+
+uint64_t NativeCall(uintptr_t target, const uint64_t (&a)[8]) {
+  using Fn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+  return reinterpret_cast<Fn>(target)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+}
+
 bool Active() { return g_call != nullptr; }
 
 bool Init(ExportLookup lookup, GuestCall caller, MakeGuestCallback callbacks, Config config) {
@@ -780,7 +795,8 @@ bool Init(ExportLookup lookup, GuestCall caller, MakeGuestCallback callbacks, Co
   Il2cppIntercept::Init([](std::string_view n) { return Symbol(n); }, [](std::string_view n) { return Symbol(n); }, true);
   if (!g_icallRegistrar) g_icallRegistrar = &RegisterIcallThunk;
   PlayerPrefs::SetStringMaker(Symbol("il2cpp_string_new_utf16"));
-  if (const auto raiser = g_lookup("mono_raise_exception")) IcallBridge::SetExceptionRaiser(*raiser);
+  if (!g_config.native)
+    if (const auto raiser = g_lookup("mono_raise_exception")) IcallBridge::SetExceptionRaiser(*raiser);
   const char* required[] = {"mono_jit_init_version", "mono_domain_assembly_open", "mono_runtime_invoke", "mono_class_get_userdata_offset"};
   bool ok = true;
   for (const char* r : required) if (!Export(r)) ok = false;

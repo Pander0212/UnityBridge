@@ -55,16 +55,20 @@ int FakeClosestPowerOfTwo(int v) {
 
 } // namespace
 
-int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
+// `runtime`: the mini Win32 of a Windows Mono DLL, or nullptr for a native Mono (M11).
+int RunShimTest(Win32::Runtime* runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
                 MonoIl2cpp::GuestCall call, const std::string& managed, const std::string& mono, const std::string& hostManaged,
                 void (*threadSetup)()) {
-  MonoIl2cpp::Config cfg {managed, mono, hostManaged};
-  auto make = [&runtime](MonoIl2cpp::HostCallback cb, const char* name) -> uintptr_t {
-    if (g_ncbs >= 16) return 0;
-    g_cbs[g_ncbs] = cb;
-    return runtime.BindCallback(kTramps[g_ncbs++], name).value_or(0);
-  };
-  IcallBridge::Init(&runtime);
+  MonoIl2cpp::Config cfg {managed, mono, hostManaged, runtime == nullptr};
+  MonoIl2cpp::MakeGuestCallback make = MonoIl2cpp::NativeCallbacks();
+  if (runtime) {
+    make = [runtime](MonoIl2cpp::HostCallback cb, const char* name) -> uintptr_t {
+      if (g_ncbs >= 16) return 0;
+      g_cbs[g_ncbs] = cb;
+      return runtime->BindCallback(kTramps[g_ncbs++], name).value_or(0);
+    };
+    IcallBridge::Init(runtime);
+  }
   Check(MonoIl2cpp::Init(lookup, call, make, cfg), "layer bound to the Mono DLL");
   // Registered before il2cpp_init, as libunity does: they wait for the assemblies.
   auto addIcall = Fn<void (*)(const char*, const void*)>("il2cpp_add_internal_call");

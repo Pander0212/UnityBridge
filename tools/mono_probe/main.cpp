@@ -6,10 +6,13 @@
 // Game files are only read from the paths given; nothing of them is kept.
 //
 // usage: ub-mono-probe <mono-2.0-bdwgc.dll> <Game_Data/Managed> <MonoBleedingEdge> [--shim]
+//        ub-mono-probe <libmonobdwgc-2.0.so> <Game_Data/Managed> <MonoBleedingEdge> --shim
+//   (M11: Unity's Mono fork built natively for this machine; the layer calls it directly.)
 #include "loader/pe_image.h"
 #include "win32/hle.h"
 
 #include <asm/prctl.h>
+#include <dlfcn.h>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +31,7 @@
 extern "C" void ub_win32_host_entry();
 
 #include "engine/mono_il2cpp.h"
-int RunShimTest(UnityBridge::Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
+int RunShimTest(UnityBridge::Win32::Runtime* runtime, std::function<std::optional<uintptr_t>(std::string_view)> lookup,
                 UnityBridge::MonoIl2cpp::GuestCall call, const std::string& managed, const std::string& mono,
                 const std::string& hostManaged, void (*threadSetup)());
 
@@ -125,6 +128,16 @@ int main(int argc, char** argv) {
     return 2;
   }
   setvbuf(stdout, nullptr, _IOLBF, 0);
+  if (const std::string so = argv[1]; so.size() > 3 && so.compare(so.size() - 3, 3, ".so") == 0) {
+    void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { std::printf("dlopen: %s\n", dlerror()); return 1; }
+    std::printf("native Mono %s\n", argv[1]);
+    const int r = RunShimTest(nullptr, [lib](std::string_view n) -> std::optional<uintptr_t> {
+                                if (void* p = dlsym(lib, std::string(n).c_str())) return reinterpret_cast<uintptr_t>(p);
+                                return std::nullopt;
+                              }, &MonoIl2cpp::NativeCall, argv[2], argv[3], argv[2], [] {});
+    std::_Exit(r);
+  }
   const auto file = ReadFile(argv[1]);
   if (file.empty()) { std::printf("cannot read %s\n", argv[1]); return 1; }
 
@@ -190,7 +203,7 @@ int main(int argc, char** argv) {
 
   if (argc > 4 && std::string(argv[4]) == "--shim") {
     // The il2cpp-over-Mono layer, driven like libunity drives il2cpp.
-    const int r = RunShimTest(runtime, [&image](std::string_view n) { return image.Export(n); }, &CallGuest8,
+    const int r = RunShimTest(&runtime, [&image](std::string_view n) { return image.Export(n); }, &CallGuest8,
                               WindowsPath(argv[2]), WindowsPath(argv[3]), argv[2], [] {
                                 SetupGuestTeb();
                                 Win32::RunTlsCallbacks(Win32::DLL_THREAD_ATTACH);

@@ -86,7 +86,10 @@ case "$TARGET" in
           --with-lazy-gc-thread-creation=yes --enable-dtrace=no --enable-minimal=shared_perfcounters,com
           mono_cv_uscore=yes cv_mono_sizeof_sunpath=104 ac_cv_func_posix_getpwuid_r=yes
           ac_cv_func_backtrace_symbols=no ac_cv_func_finite=no ac_cv_header_curses_h=no
-          ac_cv_header_sys_random_h=yes)  # getentropy's header (configure's check fails on its own)
+          # iOS: getentropy has no declaration (Mono then reads /dev/urandom); processes cannot be
+          # started (fork, exec, system are unavailable).
+          ac_cv_func_getentropy=no ac_cv_func_fork=no ac_cv_func_vfork=no ac_cv_func_execv=no
+          ac_cv_func_execve=no ac_cv_func_execvp=no ac_cv_func_system=no)
     ;;
   *) echo "unknown target $TARGET" >&2; exit 2 ;;
 esac

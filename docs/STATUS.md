@@ -2381,3 +2381,4 @@ that its host checks are done).
     `glCompileShader`/`glLinkProgram` are wrapped (dlsym). A shader that does not compile or a program
     that does not link is logged with ANGLE's info log, and for shaders the start of the GLSL source.
     At most 24 entries.
+- **IPA run 143** (30eec09: cheaper Win32 calls, TLS as guest code, call counters, game folder as cwd, GLSL error log; run 142 cancelled by it) built.

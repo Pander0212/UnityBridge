@@ -510,6 +510,9 @@ static void w_glLinkProgram(unsigned program)
 
 static int (*r_eglSwapInterval)(void *display, int interval);
 static int ub_eglSwapInterval(void *display, int interval);
+void ub_gpu_timing_install(void);
+void ub_gpu_timing_take(double *busy_ms, double *sum_ms, double *max_ms, unsigned long *buffers);
+int ub_thermal_state(void);
 
 static void *ub_dlsym(void *handle, const char *name)
 {
@@ -2111,6 +2114,28 @@ static void *profiler(void *arg)
             continue;
         }
         line("profile: %lu frames presented so far", tl_egl_frames_presented());
+        {
+            // GPU time (gpu_timing.m): busy is the union of the command buffers' GPU intervals.
+            static unsigned long last_frames;
+            static struct timespec last_t;
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const unsigned long frames = tl_egl_frames_presented();
+            double busy, sum, longest;
+            unsigned long buffers;
+            ub_gpu_timing_take(&busy, &sum, &longest, &buffers);
+            if (last_t.tv_sec) {
+                const double secs = (now.tv_sec - last_t.tv_sec) + (now.tv_nsec - last_t.tv_nsec) / 1e9;
+                const unsigned long n = frames - last_frames;
+                static const char *const thermal[] = {"nominal", "fair", "serious", "critical"};
+                const int th = ub_thermal_state();
+                line("gpu: %.1f FPS over %.0f s; GPU busy %.0f%% (%.1f ms a frame), %.1f command buffers a frame, longest %.1f ms; thermal %s",
+                     n / secs, secs, 100.0 * busy / (secs * 1e3), n ? busy / n : 0.0, n ? (double)buffers / n : 0.0, longest,
+                     th >= 0 && th < 4 ? thermal[th] : "?");
+            }
+            last_frames = frames;
+            last_t = now;
+        }
         // Which threads work: each thread's CPU use now (thread_basic_info.cpu_usage, of TH_USAGE_SCALE),
         // the busiest ones.
         {
@@ -2259,6 +2284,7 @@ int ub_unity_engine_run(const char *unity_dir, const char *game_data, const char
     // M8: a GL context without error checking (Husk patched in scripts/fetch-husk.sh): ANGLE skips its
     // per-call validation on the GL worker (run 113: busy 82-86 %, a third of it in ANGLE).
     setenv("TL_EGL_NO_ERROR", "1", 0);
+    ub_gpu_timing_install();  // GPU time per frame in the profile lines
     tl_jni_register_hle(g_dialog_hle);  // before Husk's own tables: these win
     ub_unity_thread_enter();
     if (!interpose()) { ub_unity_thread_leave(); return 1; }

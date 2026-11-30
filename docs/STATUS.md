@@ -2553,3 +2553,15 @@ that its host checks are done).
   - **Fix:** the loader interposes `eglSwapInterval` (import and dlsym) and takes any interval above 1
     as 1, logging the first ones.
   - Memory: footprint 561 MiB, then 2,444 MiB once the game had loaded its scene, then steady (2,465 MiB).
+- **Run 160 on the device:** still about 30 FPS, falling the longer it runs. The `eglSwapInterval` clamp
+  never fired: Unity 2019.2 did not ask for an interval above 1.
+  - The game itself asks for 60: its `FPS_Limit.Start` (Assembly-CSharp IL, read on the host with dncil)
+    sets `vSyncCount = 0` and `targetFrameRate = 60` (300 in its other branch).
+  - UnityMain waits 65-80 % (libunity+0x197930), the GL worker waits 80 % in QuartzCore, i.e. for the
+    next drawable. The CPU is not the limit; the GPU, or the display path, is. Falling over time suggests
+    thermal throttling.
+  - **Measurement, next build:**
+    - `app/Sources/gpu_timing.m` hooks `-[MTLCommandBuffer commit]` of the device's command buffer
+      classes (ANGLE has no GL timer queries) and sums each buffer's GPU interval.
+    - Each profile round then logs "gpu: FPS, GPU busy %, ms a frame, command buffers a frame, longest
+      buffer, thermal state" (NSProcessInfo.thermalState).

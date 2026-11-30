@@ -2497,3 +2497,27 @@ that its host checks are done).
   - Known risk: libunity's icalls follow Android's AAPCS64, but Mono's iOS JIT calls them with
     Apple's convention. The two differ only for arguments passed on the stack (after 8 integer or 8
     float arguments), which Apple packs by size.
+- **M11, step 3: the calling convention for libunity's InternalCalls, and the iOS build in CI.**
+  - **The problem:** on iOS, Mono's arm64 JIT uses Apple's convention, which packs arguments on the
+    stack by their size. libunity is an Android library (AAPCS64: 8-byte slots).
+    - The game's Unity assemblies have **48 InternalCalls with more than 8 arguments**
+      (`UB_WIDE_ICALLS`); among them `TextGenerator.Populate_Internal_Injected` (23 arguments, UI text),
+      `CommandBuffer.GetTemporaryRT` and `Graphics.Internal_DrawMesh_Injected`.
+  - **The fix, `scripts/mono-patches/0002-icall-aapcs.patch`:**
+    - `mono_add_internal_call_aapcs` registers and marks the function.
+    - Only the native call inside the managed-to-native wrapper is then laid out per AAPCS64
+      (`MONO_CALL_FASTCALL` on that call's signature; `CallInfo.apple_abi` per call instead of the
+      global `ios_abi`). A first version marked the wrapper's own signature, so its managed callers
+      no longer matched its prologue.
+    - The layer registers libunity's icalls with it on aarch64.
+  - **Test** (`ub-mono-native-probe`, qemu-aarch64; `MONO_ARM64_APPLE_ABI=1` forces Apple's layout on
+    Linux): a stand-in for `TextGenerator.Populate_Internal_Injected` checks all 23 values.
+    - Passes with AAPCS64.
+    - Passes with Apple's layout and the mark.
+    - **Fails** with Apple's layout without the mark (`UB_MONO_NO_AAPCS`): values from the 10th
+      argument on are wrong. The test catches the problem, and the patch fixes it.
+  - **iOS build in CI, step by step:**
+    - configure's cross-compile answers as in Unity's build.pl;
+    - gnu99, and Mono's old libgc skipped (Xcode 26's clang rejects its K&R C);
+    - only the `libmonobdwgc-2.0.la` target;
+    - `OBJC_OLD_DISPATCH_PROTOTYPES` for `mono-threads-mach-helper.c`.

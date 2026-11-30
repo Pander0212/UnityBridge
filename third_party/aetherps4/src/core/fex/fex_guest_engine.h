@@ -61,6 +61,9 @@ struct GuestRunResult final {
 
 #ifndef _WIN32
 bool HandleGuestSignal(int signal, siginfo_t* info, void* rawContext) noexcept;
+// UnityBridge (M10): a fault on the current guest thread's call-ret stack (its guard pages, after calls
+// that never returned through ret): resets the stack pointer (x25) in `rawContext` and returns true.
+bool ResetCallRetStackOnFault(std::uintptr_t faultAddress, void* rawContext) noexcept;
 // Narrow recovery for a fault whose PC lands exactly on the writable alias of a live JIT
 // code buffer instead of its executable alias (a distinct bug from the BUS_ADRALN case
 // HandleGuestSignal handles). Only engages for a plain instruction-fetch fault where the
@@ -143,6 +146,13 @@ struct Win64Call final {
   std::array<std::uint64_t, 4> Gpr {};
   std::array<std::array<std::uint64_t, 2>, 4> Xmm {};
   std::span<const std::uint64_t> Stack {};
+  // UnityBridge (M8): bytes of guest stack kept free above the stack arguments, left as they are;
+  // their address is stored to *ReservedAt. The caller fills them later (the GC scans them).
+  std::uint64_t ReserveBytes {};
+  std::uint64_t* ReservedAt {};
+  // UnityBridge (M8): no XMM arguments and no XMM result wanted. The vector state is then neither
+  // rebuilt nor written around the call (the bridge's il2cpp calls: integers and pointers only).
+  bool IntegerOnly {};
 };
 
 class GuestEngine final {

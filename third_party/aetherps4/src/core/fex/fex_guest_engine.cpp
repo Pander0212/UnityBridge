@@ -452,6 +452,15 @@ public:
       FEXCore::Config::Load();
       FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
       FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+      // UnityBridge (M6): x86's memory order for vector moves and REP MOVS/STOS too. FEX's defaults
+      // keep only scalar loads and stores ordered; MSVC initialises and copies objects with SSE moves
+      // and rep stos, so another core could see a freshly published object with fields still null
+      // (Unity 6, runs 83-84: Stack<T>._array null in URP's RenderGraph, at random). BACHATA_FEX_WEAK_VECTOR_TSO
+      // turns this off again, for comparison.
+      if (std::getenv("BACHATA_FEX_WEAK_VECTOR_TSO") == nullptr) {
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED, "1");
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED, "1");
+      }
       const bool traceEnabled = std::getenv("BACHATA_FEX_TRACE") != nullptr;
       FEXCore::Config::Set(FEXCore::Config::CONFIG_X86DISASSEMBLE,
                            traceEnabled ? "1" : "0");
@@ -1552,6 +1561,27 @@ void SignalSafeLog(const char* fmt, ...) noexcept {
   }
 }
 
+// UnityBridge (M10): FEX keeps a return-address stack for guest call/ret (x25 in JIT code). Code whose calls
+// do not come back through ret (Mono's trampolines) runs it down into its guard page. FEX's Windows
+// frontends catch that fault and point the stack back at its default spot (CallRetStack.h,
+// HandleAccessViolation); this does the same for a fault on the current thread's call-ret stack.
+bool ResetCallRetStackOnFault(std::uintptr_t faultAddress, void* rawContext) noexcept {
+#if defined(__aarch64__) && defined(__APPLE__)
+  auto* thread = ActiveFexExecution.Thread;
+  if (thread == nullptr || thread->CallRetStackBase == nullptr || rawContext == nullptr) return false;
+  const auto base = reinterpret_cast<std::uintptr_t>(thread->CallRetStackBase);
+  constexpr auto size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+  if (faultAddress < base - kRequiredPageSize || faultAddress >= base + size + kRequiredPageSize) return false;
+  auto* context = reinterpret_cast<ucontext_t*>(rawContext);
+  context->uc_mcontext->__ss.__x[25] = base + size / 4;  // REG_CALLRET_SP, as CallRetStack::Initialize sets it
+  return true;
+#else
+  (void)faultAddress;
+  (void)rawContext;
+  return false;
+#endif
+}
+
 bool HandleGuestSignal(int signal, siginfo_t* info, void* rawContext) noexcept {
   // Absolute minimal, unconditional entry marker: no va_args, no vsnprintf, no
   // buffer formatting -- a single hardcoded string literal and one write(2) call,
@@ -2472,6 +2502,8 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
     native = idle->Native;
   }
   if (ImplState->Syscalls->QueryGuestExecutableRange(native, call.Rip).Size == 0) {
+    std::fprintf(stderr, "UB_FEX CallWin64(%#llx): not in guest code (%s)\n",
+                 static_cast<unsigned long long>(call.Rip), nested ? "nested" : "outermost");
     return Failure(EngineStage::Mapping, EFAULT);
   }
 
@@ -2480,16 +2512,28 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   // rsp = 8 (mod 16) the callee starts aligned like after a `call`; its shadow space and stack
   // arguments follow at entry + 8 and entry + 0x28.
   const std::uint64_t below = nested ? frame.gregs[FEXCore::X86State::REG_RSP] : idle->Request.Rsp;
-  const std::uint64_t needed = 0x18 + 8 * call.Stack.size() + 0x80;
-  if (below < needed) return Failure(EngineStage::Mapping, EFAULT);
+  const std::uint64_t belowRspForRestore = frame.gregs[FEXCore::X86State::REG_RSP];
+  const std::uint64_t reserve = (call.ReserveBytes + 15) & ~std::uint64_t {15};
+  const std::uint64_t needed = 0x18 + 8 * call.Stack.size() + 16 + reserve + 0x80;
+  if (below < needed) {
+    std::fprintf(stderr, "UB_FEX CallWin64(%#llx): guest stack at %#llx too low (%s)\n",
+                 static_cast<unsigned long long>(call.Rip), static_cast<unsigned long long>(below),
+                 nested ? "nested" : "outermost");
+    return Failure(EngineStage::Mapping, EFAULT);
+  }
   const std::uint64_t rsp = ((below - needed) & ~std::uint64_t {15}) + 8;
   const std::uint64_t args = rsp - 16 + 0x28;
   if (!call.Stack.empty()) {
     if (!ImplState->Syscalls->IsWritableRange(native, args, 8 * call.Stack.size())) {
+      // UnityBridge: say which check failed (run 70: three bridge calls failed here before a crash).
+      std::fprintf(stderr, "UB_FEX CallWin64(%#llx): stack arguments at %#llx not writable (%s, rsp %#llx)\n",
+                   static_cast<unsigned long long>(call.Rip), static_cast<unsigned long long>(args),
+                   nested ? "nested" : "outermost", static_cast<unsigned long long>(below));
       return Failure(EngineStage::Mapping, EFAULT);
     }
     std::memcpy(reinterpret_cast<void*>(args), call.Stack.data(), 8 * call.Stack.size());
   }
+  if (call.ReservedAt) *call.ReservedAt = reserve ? (args + 8 * call.Stack.size() + 15) & ~std::uint64_t {15} : 0;
 
   // Nested, the syscall handler restores the caller's registers from its HleCallFrame after Invoke;
   // only rip is put back here.
@@ -2500,13 +2544,19 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   frame.gregs[FEXCore::X86State::REG_RSP] = rsp;
   std::array<__uint128_t, FEXCore::Core::CPUState::NUM_XMMS> xmm {};
   std::array<__uint128_t, FEXCore::Core::CPUState::NUM_XMMS> ymmHigh {};
-  ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
-                                              ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
-  for (size_t index = 0; index < call.Xmm.size(); ++index) std::memcpy(&xmm[index], call.Xmm[index].data(), sizeof(xmm[index]));
-  ImplState->Context->SetXMMRegistersFromState(native, xmm.data(),
-                                               ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+  if (!call.IntegerOnly) {  // UnityBridge (M8): 2-4 % of UnityMain went to rebuilding XMM state per call
+    ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
+                                                ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+    for (size_t index = 0; index < call.Xmm.size(); ++index) std::memcpy(&xmm[index], call.Xmm[index].data(), sizeof(xmm[index]));
+    ImplState->Context->SetXMMRegistersFromState(native, xmm.data(),
+                                                 ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+  }
 
   const auto savedRip = frame.rip;
+  // UnityBridge (M8): nested, the caller's rsp too. The syscall handler restores it only when the
+  // import returns, so several nested calls within one import each started lower than the last (run
+  // 102: UnityMain's 64 MiB guest stack used up after about a thousand callbacks in one InternalCall).
+  const auto savedRsp = belowRspForRestore;
   BridgeSyscallHandler::InvocationState local;
   auto& invocation = nested ? local : idle->Invocation;
   {
@@ -2517,7 +2567,10 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
                                          ImplState->Syscalls.get()};
     ImplState->Context->HandleCallback(native, call.Rip);
   }
-  if (ImplState->Syscalls->FailureResult(invocation)) return *ImplState->Syscalls->FailureResult(invocation);
+  if (ImplState->Syscalls->FailureResult(invocation)) {
+    if (nested) frame.gregs[FEXCore::X86State::REG_RSP] = savedRsp;
+    return *ImplState->Syscalls->FailureResult(invocation);
+  }
 
   Core::GuestExecutionState result;
   result.FirstRip = call.Rip;
@@ -2526,11 +2579,14 @@ EngineResult<Core::GuestExecutionState> GuestEngine::CallWin64(Thread* idle, con
   result.Rsp = frame.gregs[FEXCore::X86State::REG_RSP];
   std::copy(std::begin(frame.gregs), std::end(frame.gregs), result.Gpr.begin());
   result.Rflags = ImplState->Context->ReconstructCompactedEFLAGS(native, false, nullptr, 0);
-  ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
-                                              ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
-  for (size_t index = 0; index < xmm.size(); ++index) std::memcpy(result.Xmm[index].data(), &xmm[index], sizeof(xmm[index]));
+  if (!call.IntegerOnly) {
+    ImplState->Context->ReconstructXMMRegisters(native, xmm.data(),
+                                                ImplState->HostFeatures.SupportsAVX ? ymmHigh.data() : nullptr);
+    for (size_t index = 0; index < xmm.size(); ++index) std::memcpy(result.Xmm[index].data(), &xmm[index], sizeof(xmm[index]));
+  }
   result.StopReason = Core::GuestStopReason::Returned;
   frame.rip = savedRip;
+  if (nested) frame.gregs[FEXCore::X86State::REG_RSP] = savedRsp;
   return result;
 }
 

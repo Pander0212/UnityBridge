@@ -4,6 +4,7 @@
 // without FILE_FLAG_OVERLAPPED.
 #include "common.h"
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -61,6 +62,24 @@ void SetProfileRoot(std::string hostDirectory) {
   g_profileRoot = std::move(hostDirectory);
 }
 
+// The guest's current directory (M10: a game reading "Language/german/ui.txt" relative to its own folder,
+// where Windows starts it); empty: the process's.
+std::string g_guestCwd;
+
+std::string GuestCwd() {
+  {
+    std::scoped_lock lock {g_pathMutex};
+    if (!g_guestCwd.empty()) return g_guestCwd;
+  }
+  char cwd[4096];
+  return ::getcwd(cwd, sizeof(cwd)) ? std::string(cwd) : std::string("/");
+}
+
+void SetGuestCurrentDirectory(std::string hostDirectory) {
+  std::scoped_lock lock {g_pathMutex};
+  g_guestCwd = std::move(hostDirectory);
+}
+
 std::string HostPath(std::u16string_view windowsPath) {
   std::string path = ToUtf8(windowsPath);
   for (auto& ch : path) if (ch == '\\') ch = '/';
@@ -69,7 +88,8 @@ std::string HostPath(std::u16string_view windowsPath) {
   if (path.empty()) path = "/";
   std::scoped_lock lock {g_pathMutex};
   if (StartsWithFolder(path, kProfile)) path = g_profileRoot + path.substr(kProfile.size());
-  return path;  // a path without a leading slash stays relative to the current directory
+  if (!path.empty() && path[0] != '/' && !g_guestCwd.empty()) path = g_guestCwd + "/" + path;  // relative to the guest's folder
+  return path;  // otherwise a path without a leading slash stays relative to the process's directory
 }
 
 std::u16string WindowsPath(std::string_view hostPath) {
@@ -137,7 +157,16 @@ void StoreAttributeData(uint64_t out, const struct stat& st) {
 struct File {
   int fd = -1;
   bool directory = false;
-  ~File() { if (fd >= 0) ::close(fd); }
+  // A directory's enumeration through NtQueryDirectoryFile: its host path, the open listing, the
+  // pattern given on the first call, and an entry read but not yet returned (it did not fit).
+  std::string path;
+  DIR* listing = nullptr;
+  std::string pattern = "*";
+  std::string pending;
+  ~File() {
+    if (listing) closedir(listing);
+    if (fd >= 0) ::close(fd);
+  }
 };
 
 struct Find {
@@ -192,6 +221,7 @@ uint64_t CreateFileW(CallContext& c) {
     auto file = std::make_shared<File>();
     file->fd = ::open(path.c_str(), O_RDONLY);
     file->directory = true;
+    file->path = path;
     if (file->fd < 0) return SetError(ErrorFromErrno(errno), kInvalidHandle);
     std::scoped_lock lock {g_mutex};
     const auto h = NewHandle();
@@ -325,8 +355,15 @@ uint64_t GetFileInformationByHandleEx(CallContext& c) {
   const auto file = FindFile(c.Arg(0));
   struct stat st {};
   if (!file || ::fstat(file->fd, &st) != 0) return SetError(ERROR_INVALID_HANDLE, kFalse);
-  if (static_cast<DWORD>(c.Arg(1)) != 1 || c.Arg(3) < 24) return SetError(ERROR_INVALID_PARAMETER, kFalse);
   const uint64_t out = c.Arg(2);
+  if (static_cast<DWORD>(c.Arg(1)) == 0 && c.Arg(3) >= 40) {
+    // FileBasicInfo (0): creation, last access, last write, change times (FILETIME), attributes (M10: Mono).
+    const uint64_t t = FileTime(ModifiedTime(st));
+    for (int k = 0; k < 4; ++k) Store<uint64_t>(out + 8 * k, t);
+    Store<DWORD>(out + 32, Attributes(st));
+    return kTrue;
+  }
+  if (static_cast<DWORD>(c.Arg(1)) != 1 || c.Arg(3) < 24) return SetError(ERROR_INVALID_PARAMETER, kFalse);
   Store<int64_t>(out, st.st_size);
   Store<int64_t>(out + 8, st.st_size);
   Store<DWORD>(out + 16, static_cast<DWORD>(st.st_nlink));
@@ -346,6 +383,12 @@ uint64_t GetFileAttributesExW(CallContext& c) {
   if (::stat(ArgPath(c, 0).c_str(), &st) != 0) return SetError(ErrorFromErrno(errno), kFalse);
   StoreAttributeData(c.Arg(2), st);
   return kTrue;
+}
+
+uint64_t GetFileAttributesW(CallContext& c) {
+  struct stat st {};
+  if (::stat(ArgPath(c, 0).c_str(), &st) != 0) return SetError(ErrorFromErrno(errno), INVALID_FILE_ATTRIBUTES);
+  return Attributes(st);
 }
 
 uint64_t SetFileAttributesW(CallContext& c) {
@@ -465,16 +508,138 @@ uint64_t FindClose(CallContext& c) {
   return g_finds.erase(c.Arg(0)) ? kTrue : SetError(ERROR_INVALID_HANDLE, kFalse);
 }
 
+// NtQueryDirectoryFile(handle, event, apcRoutine, apcContext, ioStatus, buffer, length, class,
+// returnSingleEntry, fileName, restartScan) on a directory opened with CreateFileW: .NET's
+// Directory/FileSystemEnumerator uses it on Windows. Synchronous only; the information classes
+// FileDirectoryInformation (1), FileFullDirectoryInformation (2), FileBothDirectoryInformation (3)
+// and FileNamesInformation (12). Entries are 8-byte aligned and chained by NextEntryOffset; "." and
+// ".." are listed, as Windows does.
+constexpr uint64_t kStatusSuccess = 0, kStatusBufferOverflow = 0x80000005, kStatusNoMoreFiles = 0x80000006,
+                   kStatusInvalidInfoClass = 0xc0000003, kStatusInvalidHandle = 0xc0000008;
+
+uint64_t NtQueryDirectoryFile(CallContext& c) {
+  const auto file = FindFile(c.Arg(0));
+  const uint64_t ioStatus = c.Arg(4), buffer = c.Arg(5);
+  const auto length = static_cast<uint32_t>(c.Arg(6));
+  const auto infoClass = static_cast<uint32_t>(c.Arg(7));
+  const bool single = static_cast<uint8_t>(c.Arg(8)) != 0;
+  const uint64_t fileName = c.Arg(9);  // UNICODE_STRING*: Length (bytes), MaximumLength, Buffer at +8
+  const bool restart = static_cast<uint8_t>(c.Arg(10)) != 0;
+  auto finish = [&](uint64_t status, uint64_t written) {
+    if (ioStatus) {
+      Store<uint64_t>(ioStatus, status);
+      Store<uint64_t>(ioStatus + 8, written);
+    }
+    static std::atomic<int> logged {0};
+    if (logged.fetch_add(1) < 24)
+      std::fprintf(stderr, "UB_WIN32 NtQueryDirectoryFile(%s, class %u%s) -> %#llx, %llu bytes\n",
+                   file ? file->path.c_str() : "(not a file handle)", infoClass, restart ? ", restart" : "",
+                   static_cast<unsigned long long>(status), static_cast<unsigned long long>(written));
+    return status;
+  };
+  if (!file || !file->directory) return finish(kStatusInvalidHandle, 0);
+  uint32_t nameOffset;
+  switch (infoClass) {
+  case 1: nameOffset = 64; break;
+  case 2: nameOffset = 68; break;
+  case 3: nameOffset = 94; break;
+  case 12: nameOffset = 12; break;
+  default:
+    std::fprintf(stderr, "UB_WIN32 NtQueryDirectoryFile: information class %u not supported\n", infoClass);
+    return finish(kStatusInvalidInfoClass, 0);
+  }
+
+  std::scoped_lock lock {g_mutex};  // one enumeration at a time per process is plenty
+  if (restart || file->listing == nullptr) {
+    if (file->listing) closedir(file->listing);
+    file->listing = opendir(file->path.c_str());
+    file->pending.clear();
+    if (fileName && Load<uint16_t>(fileName) > 0) {
+      const auto* text = reinterpret_cast<const char16_t*>(Load<uint64_t>(fileName + 8));
+      file->pattern = Lower(ToUtf8(std::u16string_view(text, Load<uint16_t>(fileName) / 2)));
+    } else {
+      file->pattern = "*";
+    }
+    if (file->listing == nullptr) return finish(kStatusInvalidHandle, 0);
+  }
+
+  uint32_t offset = 0, previous = 0, end = 0;
+  bool any = false;
+  for (;;) {
+    std::string name;
+    if (!file->pending.empty()) {
+      name = std::move(file->pending);
+      file->pending.clear();
+    } else {
+      dirent* entry = readdir(file->listing);
+      if (entry == nullptr) break;
+      name = entry->d_name;
+    }
+    if (!Matches(file->pattern.c_str(), Lower(name).c_str())) continue;
+    struct stat st {};
+    if (::stat((file->path + "/" + name).c_str(), &st) != 0) continue;
+    const auto wide = ToUtf16(name);
+    const uint32_t nameBytes = static_cast<uint32_t>(wide.size() * 2);
+    const uint32_t size = nameOffset + nameBytes;
+    if (offset + size > length) {
+      file->pending = name;  // returned by the next call
+      if (!any) return finish(kStatusBufferOverflow, 0);
+      break;
+    }
+    const uint64_t e = buffer + offset;
+    std::memset(reinterpret_cast<void*>(e), 0, size);
+    if (infoClass == 12) {
+      Store<uint32_t>(e + 8, nameBytes);
+    } else {
+      const uint64_t time = FileTime(ModifiedTime(st));
+      const uint64_t bytes = S_ISDIR(st.st_mode) ? 0 : static_cast<uint64_t>(st.st_size);
+      for (int i = 0; i < 4; ++i) Store<uint64_t>(e + 8 + 8 * i, time);  // creation, access, write, change
+      Store<uint64_t>(e + 40, bytes);                                    // EndOfFile
+      Store<uint64_t>(e + 48, (bytes + 4095) & ~uint64_t {4095});        // AllocationSize
+      Store<uint32_t>(e + 56, Attributes(st));
+      Store<uint32_t>(e + 60, nameBytes);
+    }
+    std::memcpy(reinterpret_cast<void*>(e + nameOffset), wide.data(), nameBytes);
+    if (any) Store<uint32_t>(buffer + previous, offset - previous);  // the previous entry's NextEntryOffset
+    any = true;
+    previous = offset;
+    end = offset + size;
+    offset = (end + 7) & ~uint32_t {7};
+    if (single) break;
+  }
+  if (!any) return finish(kStatusNoMoreFiles, 0);
+  return finish(kStatusSuccess, end);
+}
+
+// RtlNtStatusToDosError(status): the Win32 error for an NTSTATUS, which .NET's file enumeration asks
+// for whenever NtQueryDirectoryFile does not return success or no-more-files. The statuses our
+// ntdll returns and the common file ones; anything else ERROR_MR_MID_NOT_FOUND, as Windows does.
+uint64_t RtlNtStatusToDosError(CallContext& c) {
+  switch (static_cast<uint32_t>(c.Arg(0))) {
+  case 0x00000000: return 0;                       // STATUS_SUCCESS
+  case 0x80000005: return 234;                     // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
+  case 0x80000006: return 18;                      // STATUS_NO_MORE_FILES
+  case 0xc0000003: return 87;                      // STATUS_INVALID_INFO_CLASS -> ERROR_INVALID_PARAMETER
+  case 0xc0000008: return 6;                       // STATUS_INVALID_HANDLE
+  case 0xc000000d: return 87;                      // STATUS_INVALID_PARAMETER
+  case 0xc000000f: return 2;                       // STATUS_NO_SUCH_FILE -> ERROR_FILE_NOT_FOUND
+  case 0xc0000022: return 5;                       // STATUS_ACCESS_DENIED
+  case 0xc0000023: return 122;                     // STATUS_BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
+  case 0xc0000034: return 2;                       // STATUS_OBJECT_NAME_NOT_FOUND -> ERROR_FILE_NOT_FOUND
+  case 0xc000003a: return 3;                       // STATUS_OBJECT_PATH_NOT_FOUND -> ERROR_PATH_NOT_FOUND
+  case 0xc0000035: return 183;                     // STATUS_OBJECT_NAME_COLLISION -> ERROR_ALREADY_EXISTS
+  case 0xc0000043: return 32;                      // STATUS_SHARING_VIOLATION
+  case 0xc0000103: return 267;                     // STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY
+  default: return 317;                             // ERROR_MR_MID_NOT_FOUND
+  }
+}
+
 // ---- path queries ------------------------------------------------------------------------
 
 uint64_t GetFullPathNameW(CallContext& c) {
   const auto input = ReadWide(c.Ptr<const char16_t>(0));
   std::string host = HostPath(input);
-  if (host.empty() || host[0] != '/') {
-    char cwd[4096];
-    if (::getcwd(cwd, sizeof(cwd)) == nullptr) return SetError(ERROR_INVALID_PARAMETER, 0);
-    host = std::string(cwd) + "/" + host;
-  }
+  if (host.empty() || host[0] != '/') host = GuestCwd() + "/" + host;
   // Collapse "." and ".." the way Windows does, without touching the file system.
   std::vector<std::string> parts;
   size_t start = 0;
@@ -506,9 +671,15 @@ uint64_t GetLongPathNameW(CallContext& c) {
 }
 
 uint64_t GetCurrentDirectoryW(CallContext& c) {
-  char cwd[4096];
-  if (::getcwd(cwd, sizeof(cwd)) == nullptr) return SetError(ERROR_INVALID_PARAMETER, 0);
-  return CopyWideOut(WindowsPath(cwd), c.Ptr<char16_t>(1), static_cast<DWORD>(c.Arg(0)));
+  return CopyWideOut(WindowsPath(GuestCwd()), c.Ptr<char16_t>(1), static_cast<DWORD>(c.Arg(0)));
+}
+
+uint64_t SetCurrentDirectoryW(CallContext& c) {
+  const auto host = ArgPath(c, 0);
+  struct stat st {};
+  if (::stat(host.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return SetError(ERROR_PATH_NOT_FOUND, kFalse);
+  SetGuestCurrentDirectory(host);
+  return kTrue;
 }
 
 uint64_t GetTempPathW(CallContext& c) {
@@ -604,13 +775,15 @@ void RegisterKernel32Files(std::vector<Function>& out) {
   UB_FN(CreateFileW); UB_FN(ReadFile); UB_FN(WriteFile); UB_FN(SetFilePointer); UB_FN(SetFilePointerEx);
   UB_FN(GetFileSizeEx); UB_FN(FlushFileBuffers); UB_FN(SetEndOfFile); UB_FN(GetFileInformationByHandleEx);
   UB_FN(SetFileInformationByHandle); UB_FN(GetOverlappedResult); UB_FN(CancelIoEx);
-  UB_FN(GetFileAttributesExW); UB_FN(SetFileAttributesW); UB_FN(CreateDirectoryW); UB_FN(RemoveDirectoryW);
+  UB_FN(GetFileAttributesExW); UB_FN(GetFileAttributesW); UB_FN(SetFileAttributesW); UB_FN(CreateDirectoryW); UB_FN(RemoveDirectoryW);
   UB_FN(DeleteFileW); UB_FN(MoveFileExW); UB_FN(ReplaceFileW); UB_FN(CopyFileExW);
   UB_FN(DeleteVolumeMountPointW); UB_FN(GetLogicalDrives);
   UB_FN(FindFirstFileExW); UB_FN(FindNextFileW); UB_FN(FindClose);
-  UB_FN(GetFullPathNameW); UB_FN(GetLongPathNameW); UB_FN(GetCurrentDirectoryW); UB_FN(GetTempPathW);
+  UB_FN(GetFullPathNameW); UB_FN(GetLongPathNameW); UB_FN(GetCurrentDirectoryW); UB_FN(SetCurrentDirectoryW); UB_FN(GetTempPathW);
   UB_FN(CreateFileMappingW); UB_FN(OpenFileMappingW); UB_FN(MapViewOfFile); UB_FN(UnmapViewOfFile);
 #undef UB_FN
+  out.push_back({"ntdll.dll", "NtQueryDirectoryFile", &NtQueryDirectoryFile});
+  out.push_back({"ntdll.dll", "RtlNtStatusToDosError", &RtlNtStatusToDosError});
 }
 
 } // namespace UnityBridge::Win32

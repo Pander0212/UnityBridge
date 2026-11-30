@@ -85,7 +85,8 @@ case "$TARGET" in
     HOST=(--host=aarch64-apple-darwin --with-tls=pthread --disable-shared-handles --disable-executables
           --with-lazy-gc-thread-creation=yes --enable-dtrace=no --enable-minimal=shared_perfcounters,com
           mono_cv_uscore=yes cv_mono_sizeof_sunpath=104 ac_cv_func_posix_getpwuid_r=yes
-          ac_cv_func_backtrace_symbols=no ac_cv_func_finite=no ac_cv_header_curses_h=no)
+          ac_cv_func_backtrace_symbols=no ac_cv_func_finite=no ac_cv_header_curses_h=no
+          ac_cv_header_sys_random_h=yes)  # getentropy's header (configure's check fails on its own)
     ;;
   *) echo "unknown target $TARGET" >&2; exit 2 ;;
 esac

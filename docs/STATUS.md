@@ -2416,3 +2416,15 @@ that its host checks are done).
     Import version 17, so the device converts again.
   - Town of Temptation now: per file, (GLES3, tier 0/1/2) x 380 (unity_builtin_extra), x 3798
     (sharedassets1), x 64 (globalgamemanagers.assets). All 6 host tests pass.
+- **Run 145 on the device:** 10-14 FPS on average (from 6, the guest-memory critical sections),
+  sound works. The screen is still pink, with the same 13 "Could not find video decode shader pass"
+  errors, so the tier fix alone was not the cause.
+  - **Cause, found on the host:** each record table entry in the GLES3 blob was 12 bytes (offset,
+    length, segment: 2019.3 and later), but Unity 2019.2 reads 8-byte entries (offset, length). The
+    reader already knew this (the D3D11 records are read with 8-byte entries); the writer did not.
+    Unity therefore found every converted record at the wrong place.
+  - The records have now been compared, parsed, with Unity's own 2019.2 GLES3 records (GUI/Text
+    Shader): same table, version 201806140, type 4, keywords, code, source map, empty bind channels,
+    tables; empty fragment record of 68 bytes like Unity's.
+  - **Fix:** 2019 shaders get 8-byte entries; import version 18. The per-tier entries stay (they match
+    Unity's own files). All 6 host tests pass.

@@ -271,14 +271,15 @@ std::string ParamsRecordBytes(const std::vector<Var>& globals, int32_t globalsSi
   return std::string(o.b.begin(), o.b.end());
 }
 
-std::vector<uint8_t> Blob(const std::vector<std::string>& records) {
+// `entry`: 12 bytes per table entry (offset, length, segment) from 2019.3 on, 8 (offset, length) before.
+std::vector<uint8_t> Blob(const std::vector<std::string>& records, size_t entry = 12) {
   Out o;
   o.I32(static_cast<int32_t>(records.size()));
-  size_t pos = 4 + 12 * records.size();
+  size_t pos = 4 + entry * records.size();
   for (const auto& r : records) {
     o.I32(static_cast<int32_t>(pos));
     o.I32(static_cast<int32_t>(r.size()));
-    o.I32(0);
+    if (entry == 12) o.I32(0);
     pos += r.size();
   }
   for (const auto& r : records) o.b.insert(o.b.end(), r.begin(), r.end());
@@ -1041,12 +1042,14 @@ bool AddGles3(Value& shader, bool replace, Stats* stats) {
   if (stats->progress) stats->progress(name + ": translating");
   std::vector<std::string> records;
   int done = 0, failed = 0;
+  bool is2019 = false;  // 2019.1-2019.2 records: 8-byte table entries (run 145: every shader rejected)
   for (auto& sub : subs->items) {
     Value* passes = sub.Field("m_Passes");
     if (!passes) continue;
     for (auto& pass : passes->items) {
       if (Path(pass, {"progVertex", "m_SubPrograms"})) {  // Unity 2019 (M10)
         Add2019Pass(pass, *dx, records, name, stats, done, failed);
+        is2019 = true;
         continue;
       }
       std::map<int64_t, std::string> names;
@@ -1105,7 +1108,7 @@ bool AddGles3(Value& shader, bool replace, Stats* stats) {
     }
   }
 
-  const auto data = Blob(records);
+  const auto data = Blob(records, is2019 ? 8 : 12);
   const auto packed = Lz4Literals(data);
   Value* blob = shader.Field("compressedBlob");
   const int d3d = PlatformIndex(shader, kD3D11);

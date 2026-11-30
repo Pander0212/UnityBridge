@@ -70,6 +70,7 @@ if [ ! -f src/configure ]; then
 fi
 
 HOST=()
+EXTRA_CFLAGS=""
 case "$TARGET" in
   x64) ;;
   aarch64-linux) HOST=(--host=aarch64-linux-gnu) ;;
@@ -78,6 +79,9 @@ case "$TARGET" in
     export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
     export CXX="$(xcrun -sdk iphoneos -f clang++) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
     export CPP="$CC -E" CXXCPP="$CXX -E"
+    # mono-threads-mach-helper.c calls objc_msgSend with arguments; the SDK declares it without them
+    # unless asked for the old (variadic) declaration.
+    EXTRA_CFLAGS="-DOBJC_OLD_DISPATCH_PROTOTYPES=1"
     # As Unity's own iOS runtime: TLS through pthread keys, no sigaltstack, no shared handles, no
     # executables (only the library), no COM.
     # The answers to configure's run tests, which cannot run when cross compiling (Unity's build.pl).
@@ -94,14 +98,14 @@ cd "$TARGET"
 # definitions of the in-tree libgc: C99 with those errors as warnings.
 CFLAGS_COMMON="-std=gnu99 -O2 -g -fPIC -fcommon -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
 if [ ! -f config.status ]; then
-  CFLAGS="$CFLAGS_COMMON" ../src/configure "${HOST[@]}" --disable-mcs-build --with-glib=embedded --disable-nls --disable-btls \
+  CFLAGS="$CFLAGS_COMMON $EXTRA_CFLAGS" ../src/configure "${HOST[@]}" --disable-mcs-build --with-glib=embedded --disable-nls --disable-btls \
     --with-mcs-docs=no --prefix="$WORK/$TARGET/inst" --disable-parallel-mark --with-sigaltstack=no \
     $([ "$TARGET" = ios ] || echo --enable-minimal=shared_perfcounters) > configure.log 2>&1
 fi
 # Mono's old in-tree libgc (mono-boehm) is not configured for aarch64, and Xcode 26's clang rejects it;
 # libmonobdwgc uses external/bdwgc.
 if [ -d libgc ] && [ "$TARGET" != ios ]; then make -j"$JOBS" -C libgc > libgc.log 2>&1; fi
-make -j"$JOBS" -C external/bdwgc CFLAGS="$CFLAGS_COMMON" > bdwgc.log 2>&1
+make -j"$JOBS" -C external/bdwgc CFLAGS="$CFLAGS_COMMON $EXTRA_CFLAGS" > bdwgc.log 2>&1
 # Logs: <work dir>/<target>/*.log.
 : > mono.log
 for d in eglib arch utils sgen metadata; do make -j"$JOBS" -C mono/$d >> mono.log 2>&1; done

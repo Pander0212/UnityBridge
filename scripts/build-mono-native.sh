@@ -112,7 +112,9 @@ if [ -d libgc ] && [ "$TARGET" != ios ]; then make -j"$JOBS" -C libgc > libgc.lo
 make -j"$JOBS" -C external/bdwgc CFLAGS="$CFLAGS_COMMON $EXTRA_CFLAGS" > bdwgc.log 2>&1
 # Logs: <work dir>/<target>/*.log.
 : > mono.log
-for d in eglib arch utils sgen metadata; do make -j"$JOBS" -C mono/$d >> mono.log 2>&1; done
+for d in eglib arch utils; do make -j"$JOBS" -C mono/$d >> mono.log 2>&1; done
+# metadata: only the bdwgc runtime (the variant for Mono's old libgc does not compile for iOS).
+make -j"$JOBS" -C mono/metadata libmonoruntimebdwgc.la >> mono.log 2>&1
 # Only the Boehm (bdwgc) runtime library: its generated headers first, then the library.
 make -C mono/mini version.h "$(sed -n 's/^arch_built = //p' mono/mini/Makefile)" >> mono.log 2>&1
 make -j"$JOBS" -C mono/mini libmonobdwgc-2.0.la >> mono.log 2>&1

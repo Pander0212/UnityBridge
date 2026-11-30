@@ -127,7 +127,7 @@ jobs:
         if: always() && steps.mono-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p logs/mono-ios
-          cp build/mono-ios/ios/*.log logs/mono-ios/ 2>/dev/null || true
+          cp build/mono-ios/*.log build/mono-ios/ios/*.log logs/mono-ios/ 2>/dev/null || true
           tail -n 60 build/mono-ios/ios/mono.log 2>/dev/null || true
       - name: Keep Mono for iOS
         if: steps.mono-cache.outputs.cache-hit != 'true' && steps.mono-build.outcome == 'success'

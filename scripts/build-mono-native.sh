@@ -12,8 +12,16 @@
 # The patches in scripts/mono-patches are applied (JIT code through a writable alias, as iOS needs).
 # Only the runtime is built (no class libraries: the game ships its own MonoBleedingEdge/lib/mono).
 # Nothing of it goes into the repository.
-set -euo pipefail
+set -Eeuo pipefail
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+# On a failure: the end of the newest log, so that CI shows why.
+on_error() {
+  local log
+  log=$(ls -t "$WORK"/*.log "$WORK"/*/*.log 2>/dev/null | head -1 || true)
+  echo "build-mono-native.sh failed at line $1${log:+; the end of $log:}" >&2
+  [ -n "$log" ] && tail -n 60 "$log" >&2
+}
+trap 'on_error $LINENO' ERR
 
 WORK=${1:?work dir}
 TARGET=${2:-x64}

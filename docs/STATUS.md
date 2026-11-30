@@ -2339,3 +2339,4 @@ that its host checks are done).
     was upside down. 2022.3 copies its back buffer to the window with a draw; 2019.2 evidently draws the
     frame to the window directly. With the 2019.2 patch, the window keeps GL's lower-left origin; render
     targets stay upper-left.
+- **IPA run 140** (9e28d70: call-ret stack reset, 2019.2 window origin) built.

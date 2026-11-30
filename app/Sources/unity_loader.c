@@ -508,6 +508,9 @@ static void w_glLinkProgram(unsigned program)
     gl_log_info("program", program, 1);
 }
 
+static int (*r_eglSwapInterval)(void *display, int interval);
+static int ub_eglSwapInterval(void *display, int interval);
+
 static void *ub_dlsym(void *handle, const char *name)
 {
     if (handle == &g_il2cpp_handle) {
@@ -553,6 +556,10 @@ static void *ub_dlsym(void *handle, const char *name)
         if (!g_gl_handle) g_gl_handle = handle;
         r_glCheckFramebufferStatus = (unsigned (*)(unsigned))r;
         return (void *)w_glCheckFramebufferStatus;
+    }
+    if (r && name && !strcmp(name, "eglSwapInterval")) {
+        r_eglSwapInterval = (int (*)(void *, int))r;
+        return (void *)ub_eglSwapInterval;
     }
     // A global lookup of an il2cpp_* name: libil2cpp.so is not loaded in Husk's namespace, so answer it here.
     if (!r && name && !strncmp(name, "il2cpp_", 7) && handle == NULL) r = ub_il2cpp_symbol(name);
@@ -1080,6 +1087,20 @@ static int ub_pthread_create(void *thread, const void *attr, void *(*fn)(void *)
 // of address space in the logs), so the regions fit, and Unity gets job workers for animation,
 // culling and skinning beside UnityMain (run 113: one job worker, UnityMain at 45-70 %).
 #define UB_NCPU "4"
+// eglSwapInterval: QualitySettings.vSyncCount reaches EGL as the swap interval. Desktop quality levels ask for
+// 2 (Town of Temptation's "Ultra": every second vblank), which on the iPhone's 60 Hz display means 30 FPS
+// (run 159: 60 FPS at first, then settling at 30). Intervals above 1 are taken as 1.
+static int ub_eglSwapInterval(void *display, int interval)
+{
+    static int logged;
+    if (interval > 1) {
+        if (logged++ < 4) line("eglSwapInterval(%d) -> 1 (vSyncCount %d would halve the frame rate)", interval, interval);
+        interval = 1;
+    }
+    if (!r_eglSwapInterval) r_eglSwapInterval = (int (*)(void *, int))tl_bionic_find("eglSwapInterval");
+    return r_eglSwapInterval ? r_eglSwapInterval(display, interval) : 1;
+}
+
 static int ub_sched_getaffinity(int pid, size_t size, void *mask)
 {
     (void)pid;
@@ -1513,6 +1534,7 @@ static bool interpose(void)
     }
     if (g_bionic_pthread_create) tl_ld_interpose("pthread_create", (void *)&ub_pthread_create), ++asked;
     tl_ld_interpose("sched_getaffinity", (void *)&ub_sched_getaffinity), ++asked;
+    tl_ld_interpose("eglSwapInterval", (void *)&ub_eglSwapInterval), ++asked;
     // M9: Android's NDK media API (AMediaExtractor, AMediaCodec, AMediaFormat, AMediaDataSource), which Husk
     // leaves as stubs, from engine/android_media: Unity's VideoPlayer demuxes and decodes through it. Guest
     // file descriptors are read through Husk's own open/pread (some are virtual ranges of the APK).

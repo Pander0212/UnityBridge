@@ -2541,3 +2541,15 @@ that its host checks are done).
   - The device loads it from `<app>/Frameworks/libmonobdwgc-2.0.dylib` (`_NSGetExecutablePath`). The
     probe.log then shows "Mono: native arm64 Mono, JIT code executed at ..., written at ...". Without it,
     or with `UB_MONO_FEX`, it uses FEX as before.
+- **Run 159 on the device: Town of Temptation on the native arm64 Mono.** The first texts ran at 60 FPS,
+  then the frame rate settled at 30.
+  - The log shows the native path ("native arm64 Mono, JIT code executed at 0x126ec4000, written at
+    0x12eec4000 (128 MiB, 614 ms)"), with 9,820 icalls registered and no FEX at all.
+  - UnityMain mostly waits now (wait<-libunity+0x197930 60-67 %); JIT code is 9-12 %, libunity 8-10 %.
+    The GL worker waits in QuartzCore for the next drawable (80-90 %). CPU is no longer the limit.
+  - **The cause of the 30 FPS:** the game's quality level 5 ("Ultra", read from globalgamemanagers on the
+    host) has `vSyncCount 2`, so every second vblank, 30 FPS at 60 Hz. Unity on Android passes it on as
+    `eglSwapInterval(2)`. (Medium/High/Very High have 1; Ultra also has shadows 2 and 4 pixel lights.)
+  - **Fix:** the loader interposes `eglSwapInterval` (import and dlsym) and takes any interval above 1
+    as 1, logging the first ones.
+  - Memory: footprint 561 MiB, then 2,444 MiB once the game had loaded its scene, then steady (2,465 MiB).

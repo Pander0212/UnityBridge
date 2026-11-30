@@ -492,9 +492,11 @@ void RegisterIcallThunk(const char* name, void* fn) {
   // Unity's JNI PlayerPrefs leak under Husk (M8): the native ones take their place here too.
   if (void* native = PlayerPrefs::Replacement(name)) fn = native;
   if (g_config.native) {  // Mono calls the function directly
-#if defined(__aarch64__) && defined(__APPLE__)
-    // libunity is an Android library: AAPCS64, not Apple's arm64 convention (scripts/mono-patches/0002).
-    static const uintptr_t aapcs = Export("mono_add_internal_call_aapcs");
+#if defined(__aarch64__)
+    // libunity is an Android library: AAPCS64, not Apple's arm64 convention (scripts/mono-patches/0002;
+    // on Linux the two are the same unless a test forces Apple's).
+    // UB_MONO_NO_AAPCS (tests): register as an ordinary InternalCall.
+    static const uintptr_t aapcs = std::getenv("UB_MONO_NO_AAPCS") ? 0 : Export("mono_add_internal_call_aapcs");
     if (aapcs) {
       Call(aapcs, {U(name), U(fn)});
       ++g_icallStats.registered;

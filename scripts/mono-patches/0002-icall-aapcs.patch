@@ -1,9 +1,11 @@
 UnityBridge M11: InternalCalls of an Android library (libunity under Husk on iOS) follow the standard
 AAPCS64, while Mono's arm64 JIT on iOS uses Apple's convention, which packs stack arguments by their size
-(the two differ once arguments go on the stack). mono_add_internal_call_aapcs (name, func) registers an
-InternalCall like mono_add_internal_call and marks the function; its managed-to-native wrapper's signature
-then carries MONO_CALL_FASTCALL, and the arm64 call info (per call now, CallInfo.apple_abi) lays out such
-a call with AAPCS64's 8-byte stack slots. Other calls, and other architectures, do not change.
+(the two differ once arguments go on the stack: TextGenerator.Populate_Internal_Injected has 23).
+mono_add_internal_call_aapcs (name, func) registers an InternalCall like mono_add_internal_call and marks
+the function; the native call inside its managed-to-native wrapper then carries MONO_CALL_FASTCALL, and
+the arm64 call info (per call now, CallInfo.apple_abi) lays it out with AAPCS64's 8-byte stack slots. The
+wrapper itself, other calls and other architectures do not change. MONO_ARM64_APPLE_ABI=1 selects Apple's
+layout on Linux, for tests (ub-mono-native-probe under qemu).
 
 diff --git a/mono/metadata/icall.c b/mono/metadata/icall.c
 --- a/mono/metadata/icall.c
@@ -48,20 +50,25 @@ diff --git a/mono/metadata/icall.c b/mono/metadata/icall.c
 diff --git a/mono/metadata/marshal.c b/mono/metadata/marshal.c
 --- a/mono/metadata/marshal.c
 +++ b/mono/metadata/marshal.c
-@@ -8122,6 +8122,13 @@
- 		if (method->string_ctor)
- 			csig->ret = &mono_defaults.string_class->byval_arg;
+@@ -8174,6 +8174,18 @@
+ 			call_sig = ret;
+ 		}
  
-+		/* UnityBridge (M11): an AAPCS64 InternalCall (mono_add_internal_call_aapcs) */
++		/*
++		 * UnityBridge (M11): an AAPCS64 InternalCall (mono_add_internal_call_aapcs). Only the native call
++		 * inside the wrapper says so; the wrapper itself keeps the managed convention of its callers.
++		 */
 +		{
 +			extern gboolean mono_icall_is_aapcs (gconstpointer method);
-+			if (mono_icall_is_aapcs (piinfo->addr))
-+				csig->call_convention = MONO_CALL_FASTCALL;
++			if (mono_icall_is_aapcs (piinfo->addr)) {
++				call_sig = mono_metadata_signature_dup_full (method->klass->image, call_sig);
++				call_sig->call_convention = MONO_CALL_FASTCALL;
++			}
 +		}
 +
- #ifdef ENABLE_ILGEN
- 		// FIXME:
- 		MonoClass *handle_stack_mark_class;
+ 		if (uses_handles) {
+ 			handle_stack_mark_class = mono_class_load_from_name (mono_get_corlib (), "Mono", "RuntimeStructs/HandleStackMark");
+ 			error_class = mono_class_load_from_name (mono_get_corlib (), "Mono", "RuntimeStructs/MonoError");
 diff --git a/mono/mini/mini-arm64.h b/mono/mini/mini-arm64.h
 --- a/mono/mini/mini-arm64.h
 +++ b/mono/mini/mini-arm64.h
@@ -77,7 +84,17 @@ diff --git a/mono/mini/mini-arm64.h b/mono/mini/mini-arm64.h
 diff --git a/mono/mini/mini-arm64.c b/mono/mini/mini-arm64.c
 --- a/mono/mini/mini-arm64.c
 +++ b/mono/mini/mini-arm64.c
-@@ -1057,7 +1057,7 @@
+@@ -245,6 +245,9 @@
+ #if defined(TARGET_IOS)
+ 	ios_abi = TRUE;
+ #endif
++	/* UnityBridge (M11), for tests on Linux: Apple's stack argument layout without iOS */
++	if (g_hasenv ("MONO_ARM64_APPLE_ABI"))
++		ios_abi = TRUE;
+ }
+ 
+ void
+@@ -1057,7 +1060,7 @@
  {
  	if (cinfo->gr >= PARAM_REGS) {
  		ainfo->storage = ArgOnStack;
@@ -86,7 +103,7 @@ diff --git a/mono/mini/mini-arm64.c b/mono/mini/mini-arm64.c
  			/* Assume size == align */
  			cinfo->stack_usage = ALIGN_TO (cinfo->stack_usage, size);
  			ainfo->offset = cinfo->stack_usage;
-@@ -1085,7 +1085,7 @@
+@@ -1085,7 +1088,7 @@
  
  	if (cinfo->fr >= FP_PARAM_REGS) {
  		ainfo->storage = single ? ArgOnStackR4 : ArgOnStackR8;
@@ -95,7 +112,7 @@ diff --git a/mono/mini/mini-arm64.c b/mono/mini/mini-arm64.c
  			cinfo->stack_usage = ALIGN_TO (cinfo->stack_usage, size);
  			ainfo->offset = cinfo->stack_usage;
  			ainfo->slot_size = size;
-@@ -1314,6 +1314,8 @@
+@@ -1314,6 +1317,8 @@
  
  	cinfo->nargs = n;
  	cinfo->pinvoke = sig->pinvoke;
@@ -104,7 +121,7 @@ diff --git a/mono/mini/mini-arm64.c b/mono/mini/mini-arm64.c
  
  	/* Return value */
  	add_param (cinfo, &cinfo->ret, sig->ret);
-@@ -1537,7 +1539,7 @@
+@@ -1537,7 +1542,7 @@
  			continue;
  		}
  

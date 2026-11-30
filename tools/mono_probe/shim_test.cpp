@@ -53,6 +53,32 @@ int FakeClosestPowerOfTwo(int v) {
   return v + 1000;
 }
 
+// UnityEngine.TextGenerator::Populate_Internal_Injected: 23 arguments (this included), 9 of them on the
+// stack, most of those smaller than 8 bytes: where Apple's arm64 convention and AAPCS64 differ.
+struct PopulateArgs {
+  void *self, *str, *font;
+  float* color;
+  int32_t fontSize;
+  float lineSpacing, scale;
+  int32_t style;
+  bool rich, best;
+  int32_t minSize, maxSize, vOver, hOver;
+  bool update;
+  int32_t anchor;
+  float ex, ey, px, py;
+  bool oob, align;
+  uint32_t* error;
+} g_populate;
+bool FakePopulate(void* self, void* str, void* font, float* color, int32_t fontSize, float lineSpacing, float scale,
+                  int32_t style, bool rich, bool best, int32_t minSize, int32_t maxSize, int32_t vOver, int32_t hOver,
+                  bool update, int32_t anchor, float ex, float ey, float px, float py, bool oob, bool align,
+                  uint32_t* error) {
+  g_populate = {self, str, font, color, fontSize, lineSpacing, scale, style, rich, best, minSize, maxSize, vOver, hOver,
+                update, anchor, ex, ey, px, py, oob, align, error};
+  if (error) *error = 0x5a5a;
+  return true;
+}
+
 } // namespace
 
 // `runtime`: the mini Win32 of a Windows Mono DLL, or nullptr for a native Mono (M11).
@@ -86,6 +112,7 @@ int RunShimTest(Win32::Runtime* runtime, std::function<std::optional<uintptr_t>(
     std::printf("  %d icall names from %s\n", n, list);
   }
   addIcall("UnityEngine.NoSuchClass::Nothing", reinterpret_cast<const void*>(&FakeClosestPowerOfTwo));
+  addIcall("UnityEngine.TextGenerator::Populate_Internal_Injected", reinterpret_cast<const void*>(&FakePopulate));
 
   using V = void*;
   auto init = Fn<int (*)(const char*)>("il2cpp_init");
@@ -282,6 +309,41 @@ int RunShimTest(Win32::Runtime* runtime, std::function<std::optional<uintptr_t>(
   Check(Fn<void* (*)(const char*)>("il2cpp_resolve_icall")("UnityEngine.Mathf::ClosestPowerOfTwo") ==
             reinterpret_cast<void*>(&FakeClosestPowerOfTwo), "resolve_icall gives the registered function");
 
+  // An InternalCall with arguments on the stack (TextGenerator.Populate_Internal_Injected).
+  {
+    V tg = nullptr;
+    for (size_t i = 0; i < n && !tg; ++i) tg = classFromName(asmImage(list[i]), "UnityEngine", "TextGenerator");
+    V populate = tg ? methodFromName(tg, "Populate_Internal_Injected", 22) : nullptr;
+    if (populate) {
+      V self = objNew(tg);
+      V str = strNew("text");
+      float color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+      float* colorRef = color;
+      int32_t fontSize = 31, style = 2, minSize = 7, maxSize = 99, vOver = 1, hOver = 0, anchor = 4;
+      float lineSpacing = 1.5f, scale = 2.0f, ex = 640.0f, ey = 480.0f, px = 0.5f, py = 0.25f;
+      bool rich = true, best = false, update = true, oob = false, align = true;
+      uint32_t error = 0;
+      V pargs[22] = {str, nullptr, colorRef, &fontSize, &lineSpacing, &scale, &style, &rich, &best, &minSize, &maxSize,
+                     &vOver, &hOver, &update, &anchor, &ex, &ey, &px, &py, &oob, &align, &error};
+      exc = nullptr;
+      g_populate = {};
+      V res = invoke(populate, self, pargs, &exc);
+      const auto& p = g_populate;
+      const bool ok = res && !exc && *static_cast<bool*>(unbox(res)) && p.self == self && p.str == str && !p.font &&
+                      p.color && p.color[1] == 0.5f && p.fontSize == 31 && p.lineSpacing == 1.5f && p.scale == 2.0f &&
+                      p.style == 2 && p.rich && !p.best && p.minSize == 7 && p.maxSize == 99 && p.vOver == 1 &&
+                      p.hOver == 0 && p.update && p.anchor == 4 && p.ex == 640.0f && p.ey == 480.0f && p.px == 0.5f &&
+                      p.py == 0.25f && !p.oob && p.align && error == 0x5a5a;
+      if (!ok)
+        std::printf("    got fontSize %d style %d rich %d best %d min %d max %d v %d h %d update %d anchor %d oob %d align %d error %#x\n",
+                    p.fontSize, p.style, p.rich, p.best, p.minSize, p.maxSize, p.vOver, p.hOver, p.update, p.anchor, p.oob,
+                    p.align, error);
+      Check(ok, "icall with 23 arguments, 9 on the stack (TextGenerator.Populate)");
+    } else {
+      std::printf("  (no TextGenerator.Populate_Internal_Injected in these assemblies)\n");
+    }
+  }
+
   // UB_INVOKE_BENCH=n: n runtime_invoke calls of a no-argument instance method (as Unity calls Update), to
   // count the Win32 calls each costs (with UB_WIN32_TRACE) and time them.
   if (const char* n = std::getenv("UB_INVOKE_BENCH")) {
@@ -313,6 +375,39 @@ int RunShimTest(Win32::Runtime* runtime, std::function<std::optional<uintptr_t>(
     t.join();
     Check(before == nullptr, "il2cpp_thread_current is NULL on an unattached thread");
     Check(made && after == made, "il2cpp_thread_attach, then the thread is current and works");
+  }
+
+  // UB_WIDE_ICALLS: InternalCalls of the game's Unity assemblies with more than 8 parameters (their last
+  // ones go on the stack, where Apple's arm64 convention and Android's AAPCS64 differ).
+  if (std::getenv("UB_WIDE_ICALLS")) {
+    auto methodFlags = Fn<uint32_t (*)(V, uint32_t*)>("il2cpp_method_get_flags");
+    auto methodParam = Fn<V (*)(V, uint32_t)>("il2cpp_method_get_param");
+    auto isInstance = Fn<bool (*)(V)>("il2cpp_method_is_instance");
+    int found = 0;
+    for (size_t i = 0; i < n; ++i) {
+      V img = asmImage(list[i]);
+      const std::string nm = imageName(img);
+      if (nm.rfind("UnityEngine", 0) != 0) continue;
+      for (size_t c = 0; c < imageCount(img); ++c) {
+        V k = imageClass(img, c);
+        void* it = nullptr;
+        while (V m = methods(k, &it)) {
+          uint32_t iflags = 0;
+          methodFlags(m, &iflags);
+          const uint32_t count = paramCount(m) + (isInstance(m) ? 1 : 0);
+          if (!(iflags & 0x1000) || count <= 8) continue;  // METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL
+          std::string line = std::string(classNs(k)) + "." + className(k) + "::" + methodName(m) + "(";
+          for (uint32_t p = 0; p < paramCount(m); ++p) {
+            char* t = typeName(methodParam(m, p));
+            line += (p ? ", " : "") + std::string(t ? t : "?");
+            ifree(t);
+          }
+          std::printf("    wide icall (%u args): %s)\n", count, line.c_str());
+          ++found;
+        }
+      }
+    }
+    std::printf("  %d InternalCalls with more than 8 arguments\n", found);
   }
 
   std::printf("  %s (%d failed)\n", g_failures ? "SHIM FAILED" : "SHIM PASSED", g_failures);

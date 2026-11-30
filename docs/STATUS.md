@@ -2353,3 +2353,27 @@ that its host checks are done).
     branch did not write (back to the previous branch, at most 16; x16 first, then x17, x15, ...). Here
     that is x16, and x17 keeps x19.
 - **IPA run 141** (483bbd4: Husk br x18 scratch) built.
+- **Run 141 on the device (2026-11-30): Town of Temptation is playable** (the user: "the game loaded past
+  the loading screen, I could play"), with the images pink, at ~2 FPS. The Husk x18 fix held: no crash.
+  - **2 FPS:** UnityMain at 100 % CPU. About 35 % is Mono's JIT code under FEX, the rest the cost of Win32
+    calls:
+    - `MachFault::NoteImport` formatted the import's name with snprintf on every call;
+    - `Runtime::Dispatch` and `StubName` took a global mutex on every call;
+    - the HLE transition itself.
+  - **Changes:**
+    - `NoteImport` keeps two string_views (the stub names are stable) and formats only for a fault report.
+    - `bound_` is reserved for every stub the memory holds. `Dispatch`, `StubName` and `FunctionForStub`
+      read it without the lock, up to an atomic count. This also fixes a latent dangling pointer:
+      Dispatch held `&bound_[id]` past the lock while BindCallback could reallocate the vector.
+    - **TlsGetValue/TlsSetValue of slots 0-63 run as guest code** in their stubs
+      (`cmp ecx, 63; mov rax, gs:[rcx*8+0x1480]; ret`), falling through to the HLE call otherwise.
+      `kStubSize` is now 64.
+    - A per-import call counter. Every 2^21 calls on a thread, the 10 most called imports are logged
+      (`UB_WIN32 most called imports: ...`), to see what else to take out of the host.
+  - **Exceptions in the game's code** (`Message_Manager.init`, `Translator.translate`:
+    IndexOutOfRange): the game reads `Language/german/*.txt` relative to the current directory, which on
+    Windows is the game's folder.
+    - The mini Win32 now has a guest current directory (`SetGuestCurrentDirectory`, `SetCurrentDirectoryW`,
+      used by `GetCurrentDirectoryW`, `GetFullPathNameW` and relative paths in `HostPath`). Mono mode sets
+      it to the game's folder.
+  - Pink images: to look at with the next log (shader programs that fail to compile or are missing).

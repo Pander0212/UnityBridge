@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <vector>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -12,7 +14,7 @@
 namespace UnityBridge::Win32 {
 namespace {
 
-constexpr size_t kStubSize = 32;
+constexpr size_t kStubSize = 64;  // room for an inline fast path before the HLE call (M10)
 
 // win32/host_entry_x64.S fills CallContext by these offsets.
 static_assert(offsetof(CallContext, id) == 0);
@@ -84,6 +86,8 @@ std::span<const Function> Functions() {
 Runtime::Runtime(StubKind kind, std::span<uint8_t> stubMemory, uintptr_t hostEntry)
     : kind_ {kind}, stubs_ {stubMemory}, hostEntry_ {hostEntry} {
   std::memset(stubs_.data(), 0xcc, stubs_.size());  // int3 between stubs
+  bound_.reserve(stubs_.size() / kStubSize);
+  calls_ = std::make_unique<std::atomic<uint64_t>[]>(stubs_.size() / kStubSize);
 }
 
 Runtime* Runtime::Current() { return g_current; }
@@ -105,13 +109,11 @@ const Function* Runtime::FunctionForStub(uintptr_t address) const {
   const auto base = reinterpret_cast<uintptr_t>(stubs_.data());
   if (address < base || address >= base + stubs_.size()) return nullptr;
   const size_t id = (address - base) / kStubSize;
-  std::scoped_lock lock {g_mutex};
-  return id < bound_.size() ? bound_[id].function : nullptr;
+  return id < boundCount_.load(std::memory_order_acquire) ? bound_[id].function : nullptr;
 }
 
 std::pair<std::string_view, std::string_view> Runtime::StubName(uint32_t id) const {
-  std::scoped_lock lock {g_mutex};
-  if (id < bound_.size()) return {bound_[id].dll, bound_[id].name};
+  if (id < boundCount_.load(std::memory_order_acquire)) return {bound_[id].dll, bound_[id].name};
   return {};
 }
 
@@ -121,6 +123,7 @@ std::optional<uintptr_t> Runtime::BindCallback(Handler handler, std::string name
   if ((size_t {id} + 1) * kStubSize > stubs_.size()) return std::nullopt;
   Function& fn = callbacks_.emplace_back(Function {"callback", name, handler});
   bound_.push_back({id, &fn, "callback", std::move(name)});
+  boundCount_.store(bound_.size(), std::memory_order_release);
   return EmitStub(id);
 }
 
@@ -146,6 +149,23 @@ uintptr_t Runtime::EmitStub(uint32_t id) {
   auto put = [&](std::initializer_list<uint8_t> bytes) { for (auto b : bytes) p[n++] = b; };
   auto put32 = [&](uint32_t v) { std::memcpy(p + n, &v, 4); n += 4; };
   auto put64 = [&](uint64_t v) { std::memcpy(p + n, &v, 8); n += 8; };
+  // M10: TLS slots 0-63 live in the TEB (TlsSlots at gs:[0x1480]), so TlsGetValue/TlsSetValue of those run as
+  // guest code, without a call into the host; other slots fall through to the HLE call below. Mono calls them
+  // constantly (mono_thread_info_current, mono_domain_get, ...).
+  const std::string& name = bound_[id].name;
+  if (bound_[id].dll == "kernel32.dll" && (name == "TlsGetValue" || name == "TlsSetValue")) {
+    put({0x83, 0xf9, 0x3f});                                    // cmp ecx, 63
+    if (name == "TlsGetValue") {
+      put({0x77, 0x0a});                                        // ja +10 (the HLE call)
+      put({0x65, 0x48, 0x8b, 0x04, 0xcd, 0x80, 0x14, 0x00, 0x00});  // mov rax, gs:[rcx*8 + 0x1480]
+      put({0xc3});                                              // ret
+    } else {
+      put({0x77, 0x0f});                                        // ja +15
+      put({0x65, 0x48, 0x89, 0x14, 0xcd, 0x80, 0x14, 0x00, 0x00});  // mov gs:[rcx*8 + 0x1480], rdx
+      put({0xb8, 0x01, 0x00, 0x00, 0x00});                      // mov eax, 1
+      put({0xc3});                                              // ret
+    }
+  }
   put({0x4c, 0x8b, 0xd1});  // mov r10, rcx  (syscall overwrites rcx; the bridge reads r10)
   put({0xb8});              // mov eax, op
   put32(op);
@@ -190,14 +210,28 @@ std::optional<uintptr_t> Runtime::Resolve(std::string_view dll, std::string_view
   const auto id = static_cast<uint32_t>(bound_.size());
   if ((size_t {id} + 1) * kStubSize > stubs_.size()) return std::nullopt;
   bound_.push_back({id, Lookup(dll, name), lowerDll, std::string(name)});
+  boundCount_.store(bound_.size(), std::memory_order_release);
   return EmitStub(id);
 }
 
 void Runtime::Dispatch(CallContext& ctx) {
-  const Stub* stub = nullptr;
-  {
-    std::scoped_lock lock {g_mutex};
-    if (ctx.id < bound_.size()) stub = &bound_[ctx.id];
+  const Stub* stub = ctx.id < boundCount_.load(std::memory_order_acquire) ? &bound_[ctx.id] : nullptr;
+  if (stub != nullptr) {
+    calls_[ctx.id].fetch_add(1, std::memory_order_relaxed);
+    // Every 2^21 calls on a thread: the most called imports so far (M10: where Mono spends its Win32 time).
+    thread_local uint32_t countdown = 1u << 21;
+    if (--countdown == 0) {
+      countdown = 1u << 21;
+      const size_t n = boundCount_.load(std::memory_order_acquire);
+      std::vector<std::pair<uint64_t, size_t>> top;
+      for (size_t i = 0; i < n; ++i)
+        if (const uint64_t k = calls_[i].load(std::memory_order_relaxed)) top.emplace_back(k, i);
+      std::partial_sort(top.begin(), top.begin() + std::min<size_t>(10, top.size()), top.end(), std::greater<>());
+      std::string line = "UB_WIN32 most called imports:";
+      for (size_t i = 0; i < top.size() && i < 10; ++i)
+        line += " " + bound_[top[i].second].name + " " + std::to_string(top[i].first);
+      std::fprintf(stderr, "%s\n", line.c_str());
+    }
   }
   if (stub == nullptr) {
     std::fprintf(stderr, "UB_WIN32 call through unknown stub %u\n", ctx.id);

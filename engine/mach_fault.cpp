@@ -86,7 +86,9 @@ FixedSite g_fixed[kMaxFixedSites];
 size_t g_fixedCount = 0;
 volatile sig_atomic_t g_inFatal = 0;
 Slot* volatile g_reporter = nullptr;  // the thread writing the fault report
-thread_local char t_lastImport[160] = "(none yet)";
+// The last Win32 import this thread called: views of the runtime's stub names (stable), formatted only
+// for a report (M10: this runs on every import call, millions under Mono).
+thread_local std::string_view t_lastDll, t_lastName;
 
 void WriteStr(const char* s) {
   if (s) { ssize_t n = write(2, s, std::strlen(s)); (void)n; }
@@ -316,7 +318,13 @@ struct ExcReply {
                 static_cast<unsigned long long>(tid));
   WriteStr(buf);
   WriteStr("UB_FAULT last win32 import on this thread: ");
-  WriteStr(t_lastImport);
+  {
+    char imp[160];
+    if (t_lastName.empty()) std::snprintf(imp, sizeof(imp), "(none yet)");
+    else std::snprintf(imp, sizeof(imp), "%.*s!%.*s", static_cast<int>(t_lastDll.size()), t_lastDll.data(),
+                       static_cast<int>(t_lastName.size()), t_lastName.data());
+    WriteStr(imp);
+  }
   WriteStr("\n");
   uint64_t rip = 0, syscallNo = 0;
   if (AetherPS4::Fex::BachataQueryGuestRipSyscall(&rip, &syscallNo)) {
@@ -584,8 +592,8 @@ void UnregisterThisThread() {
 }
 
 void NoteImport(std::string_view dll, std::string_view name) {
-  std::snprintf(t_lastImport, sizeof(t_lastImport), "%.*s!%.*s", static_cast<int>(dll.size()), dll.data(),
-                static_cast<int>(name.size()), name.data());
+  t_lastDll = dll;
+  t_lastName = name;
 }
 
 void DumpMemory(const char* tag) { DumpMemoryImpl(tag ? tag : "UB_MEM"); }

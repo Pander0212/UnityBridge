@@ -62,6 +62,24 @@ void SetProfileRoot(std::string hostDirectory) {
   g_profileRoot = std::move(hostDirectory);
 }
 
+// The guest's current directory (M10: a game reading "Language/german/ui.txt" relative to its own folder,
+// where Windows starts it); empty: the process's.
+std::string g_guestCwd;
+
+std::string GuestCwd() {
+  {
+    std::scoped_lock lock {g_pathMutex};
+    if (!g_guestCwd.empty()) return g_guestCwd;
+  }
+  char cwd[4096];
+  return ::getcwd(cwd, sizeof(cwd)) ? std::string(cwd) : std::string("/");
+}
+
+void SetGuestCurrentDirectory(std::string hostDirectory) {
+  std::scoped_lock lock {g_pathMutex};
+  g_guestCwd = std::move(hostDirectory);
+}
+
 std::string HostPath(std::u16string_view windowsPath) {
   std::string path = ToUtf8(windowsPath);
   for (auto& ch : path) if (ch == '\\') ch = '/';
@@ -70,7 +88,8 @@ std::string HostPath(std::u16string_view windowsPath) {
   if (path.empty()) path = "/";
   std::scoped_lock lock {g_pathMutex};
   if (StartsWithFolder(path, kProfile)) path = g_profileRoot + path.substr(kProfile.size());
-  return path;  // a path without a leading slash stays relative to the current directory
+  if (!path.empty() && path[0] != '/' && !g_guestCwd.empty()) path = g_guestCwd + "/" + path;  // relative to the guest's folder
+  return path;  // otherwise a path without a leading slash stays relative to the process's directory
 }
 
 std::u16string WindowsPath(std::string_view hostPath) {
@@ -620,11 +639,7 @@ uint64_t RtlNtStatusToDosError(CallContext& c) {
 uint64_t GetFullPathNameW(CallContext& c) {
   const auto input = ReadWide(c.Ptr<const char16_t>(0));
   std::string host = HostPath(input);
-  if (host.empty() || host[0] != '/') {
-    char cwd[4096];
-    if (::getcwd(cwd, sizeof(cwd)) == nullptr) return SetError(ERROR_INVALID_PARAMETER, 0);
-    host = std::string(cwd) + "/" + host;
-  }
+  if (host.empty() || host[0] != '/') host = GuestCwd() + "/" + host;
   // Collapse "." and ".." the way Windows does, without touching the file system.
   std::vector<std::string> parts;
   size_t start = 0;
@@ -656,9 +671,15 @@ uint64_t GetLongPathNameW(CallContext& c) {
 }
 
 uint64_t GetCurrentDirectoryW(CallContext& c) {
-  char cwd[4096];
-  if (::getcwd(cwd, sizeof(cwd)) == nullptr) return SetError(ERROR_INVALID_PARAMETER, 0);
-  return CopyWideOut(WindowsPath(cwd), c.Ptr<char16_t>(1), static_cast<DWORD>(c.Arg(0)));
+  return CopyWideOut(WindowsPath(GuestCwd()), c.Ptr<char16_t>(1), static_cast<DWORD>(c.Arg(0)));
+}
+
+uint64_t SetCurrentDirectoryW(CallContext& c) {
+  const auto host = ArgPath(c, 0);
+  struct stat st {};
+  if (::stat(host.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return SetError(ERROR_PATH_NOT_FOUND, kFalse);
+  SetGuestCurrentDirectory(host);
+  return kTrue;
 }
 
 uint64_t GetTempPathW(CallContext& c) {
@@ -758,7 +779,7 @@ void RegisterKernel32Files(std::vector<Function>& out) {
   UB_FN(DeleteFileW); UB_FN(MoveFileExW); UB_FN(ReplaceFileW); UB_FN(CopyFileExW);
   UB_FN(DeleteVolumeMountPointW); UB_FN(GetLogicalDrives);
   UB_FN(FindFirstFileExW); UB_FN(FindNextFileW); UB_FN(FindClose);
-  UB_FN(GetFullPathNameW); UB_FN(GetLongPathNameW); UB_FN(GetCurrentDirectoryW); UB_FN(GetTempPathW);
+  UB_FN(GetFullPathNameW); UB_FN(GetLongPathNameW); UB_FN(GetCurrentDirectoryW); UB_FN(SetCurrentDirectoryW); UB_FN(GetTempPathW);
   UB_FN(CreateFileMappingW); UB_FN(OpenFileMappingW); UB_FN(MapViewOfFile); UB_FN(UnmapViewOfFile);
 #undef UB_FN
   out.push_back({"ntdll.dll", "NtQueryDirectoryFile", &NtQueryDirectoryFile});

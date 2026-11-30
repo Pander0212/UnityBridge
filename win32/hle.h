@@ -14,6 +14,8 @@
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -118,7 +120,11 @@ private:
   StubKind kind_;
   std::span<uint8_t> stubs_;
   uintptr_t hostEntry_;
+  // Reserved for every stub the memory holds, so it never moves: Dispatch reads it without the lock,
+  // up to boundCount_ (M10: Mono makes Win32 calls by the million).
   std::vector<Stub> bound_;
+  std::atomic<size_t> boundCount_ {0};
+  std::unique_ptr<std::atomic<uint64_t>[]> calls_;  // per stub, for the hot-import report
   std::vector<std::string> unimplemented_;
   std::deque<Function> callbacks_;  // synthetic Functions for BindCallback; pointers must stay stable
 };
@@ -165,6 +171,8 @@ void SetGuestEnvironment(std::string_view name, std::string_view value);
 // protected it PAGE_EXECUTE*): [base, base + size). M10: code Mono's JIT writes, which FEX may run.
 std::optional<std::pair<uintptr_t, size_t>> ExecutableAllocation(uintptr_t address);
 std::string HostPath(std::u16string_view windowsPath);
+// The guest's current directory (a host path): relative Windows paths resolve against it.
+void SetGuestCurrentDirectory(std::string hostDirectory);
 std::u16string WindowsPath(std::string_view hostPath);
 
 // UTF-16 (Windows wchar_t) helpers for guest strings.

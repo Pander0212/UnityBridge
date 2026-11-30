@@ -1040,6 +1040,10 @@ extern "C" int ub_il2cpp_probe_run(const char* dllPath, const char* dataDir, con
     MonoIl2cpp::Config cfg {Win32::ToUtf8(Win32::WindowsPath(managedHost)),
                             Win32::ToUtf8(Win32::WindowsPath(game + "/MonoBleedingEdge")), managedHost};
     report.Line("Mono: assemblies %s, runtime files %s", cfg.managedDir.c_str(), cfg.monoDir.c_str());
+    // Windows starts a game in its own folder; games read files relative to it (Town of Temptation:
+    // "Language/german/ui.txt", run 141).
+    Win32::SetGuestCurrentDirectory(game);
+    report.Line("Mono: current directory %s", game.c_str());
     IcallBridge::Init(&runtime);
     const bool bound = MonoIl2cpp::Init([&image](std::string_view name) { return image.Export(name); }, &BridgeCall,
                                         MonoIl2cpp::CallbacksFrom(&runtime), cfg);

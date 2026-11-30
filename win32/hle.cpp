@@ -166,6 +166,47 @@ uintptr_t Runtime::EmitStub(uint32_t id) {
       put({0xc3});                                              // ret
     }
   }
+  // M10: CRITICAL_SECTION in guest code (see kernel32.cpp): OwningThread at +16 holds the owner's thread id
+  // (TEB ClientId.UniqueThread, gs:[0x48]), RecursionCount at +12 its depth. Enter takes a free or own section
+  // here and calls the host only to wait for one another thread holds; Leave and TryEnter never call it.
+  if (bound_[id].dll == "kernel32.dll" && name == "EnterCriticalSection") {
+    put({0x65, 0x48, 0x8b, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00});  // mov rax, gs:[0x48]
+    put({0x48, 0x39, 0x41, 0x10});                              // cmp [rcx+16], rax
+    put({0x74, 0x15});                                          // je +21 (own: deeper)
+    put({0x48, 0x89, 0xc2});                                    // mov rdx, rax
+    put({0x31, 0xc0});                                          // xor eax, eax
+    put({0xf0, 0x48, 0x0f, 0xb1, 0x51, 0x10});                  // lock cmpxchg [rcx+16], rdx
+    put({0x75, 0x0c});                                          // jne +12 (held: the HLE call waits)
+    put({0xc7, 0x41, 0x0c, 0x01, 0x00, 0x00, 0x00});            // mov dword [rcx+12], 1
+    put({0xc3});                                                // ret
+    put({0xff, 0x41, 0x0c});                                    // inc dword [rcx+12]
+    put({0xc3});                                                // ret
+  }
+  if (bound_[id].dll == "kernel32.dll" && name == "LeaveCriticalSection") {
+    put({0xff, 0x49, 0x0c});                                    // dec dword [rcx+12]
+    put({0x75, 0x08});                                          // jnz +8
+    put({0x48, 0xc7, 0x41, 0x10, 0x00, 0x00, 0x00, 0x00});      // mov qword [rcx+16], 0 (a release under x86 order)
+    put({0xc3});                                                // ret
+    return reinterpret_cast<uintptr_t>(p);
+  }
+  if (bound_[id].dll == "kernel32.dll" && name == "TryEnterCriticalSection") {
+    put({0x65, 0x48, 0x8b, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00});  // mov rax, gs:[0x48]
+    put({0x48, 0x39, 0x41, 0x10});                              // cmp [rcx+16], rax
+    put({0x74, 0x1a});                                          // je +26 (own)
+    put({0x48, 0x89, 0xc2});                                    // mov rdx, rax
+    put({0x31, 0xc0});                                          // xor eax, eax
+    put({0xf0, 0x48, 0x0f, 0xb1, 0x51, 0x10});                  // lock cmpxchg [rcx+16], rdx
+    put({0x75, 0x16});                                          // jne +22 (held: fail)
+    put({0xc7, 0x41, 0x0c, 0x01, 0x00, 0x00, 0x00});            // mov dword [rcx+12], 1
+    put({0xb8, 0x01, 0x00, 0x00, 0x00});                        // mov eax, 1
+    put({0xc3});                                                // ret
+    put({0xff, 0x41, 0x0c});                                    // inc dword [rcx+12]
+    put({0xb8, 0x01, 0x00, 0x00, 0x00});                        // mov eax, 1
+    put({0xc3});                                                // ret
+    put({0x31, 0xc0});                                          // xor eax, eax
+    put({0xc3});                                                // ret
+    return reinterpret_cast<uintptr_t>(p);
+  }
   put({0x4c, 0x8b, 0xd1});  // mov r10, rcx  (syscall overwrites rcx; the bridge reads r10)
   put({0xb8});              // mov eax, op
   put32(op);

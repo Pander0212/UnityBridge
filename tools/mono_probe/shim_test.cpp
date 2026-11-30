@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <chrono>
 #include <thread>
 #include <string>
 
@@ -276,6 +277,19 @@ int RunShimTest(Win32::Runtime& runtime, std::function<std::optional<uintptr_t>(
   Check(shr && *static_cast<int32_t*>(unbox(shr)) == 2 && g_shadows == 1, "icalls with enum argument and result (QualitySettings.shadows)");
   Check(Fn<void* (*)(const char*)>("il2cpp_resolve_icall")("UnityEngine.Mathf::ClosestPowerOfTwo") ==
             reinterpret_cast<void*>(&FakeClosestPowerOfTwo), "resolve_icall gives the registered function");
+
+  // UB_INVOKE_BENCH=n: n runtime_invoke calls of a no-argument instance method (as Unity calls Update), to
+  // count the Win32 calls each costs (with UB_WIN32_TRACE) and time them.
+  if (const char* n = std::getenv("UB_INVOKE_BENCH")) {
+    V clear = methodFromName(sbClass, "Clear", 0);
+    const int count = std::atoi(n);
+    std::fprintf(stderr, "UB_BENCH start\n");
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < count; ++i) { V e = nullptr; invoke(clear, sb, nullptr, &e); }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "UB_BENCH end\n");
+    std::printf("  %d runtime_invoke calls: %lld us (%.2f us each)\n", count, static_cast<long long>(us), double(us) / count);
+  }
 
   // A thread of the engine's own: not attached, il2cpp_thread_current is NULL; attached, it is a thread.
   {

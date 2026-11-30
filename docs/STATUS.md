@@ -2382,3 +2382,22 @@ that its host checks are done).
     that does not link is logged with ANGLE's info log, and for shaders the start of the GLSL source.
     At most 24 entries.
 - **IPA run 143** (30eec09: cheaper Win32 calls, TLS as guest code, call counters, game folder as cwd, GLSL error log; run 142 cancelled by it) built.
+- **Run 143 on the device (2026-11-30): 6 FPS** (from 2), images still pink, no GLSL compile/link errors
+  logged.
+  - UnityMain: 67 % translated x86 code. In a Mono game that is Mono's runtime and its Boehm GC too,
+    not only the game's JIT code.
+  - Most called imports (about 15 s): LeaveCriticalSection 17.5 M, EnterCriticalSection 14.3 M,
+    TryEnterCriticalSection 3.3 M, HeapAlloc 3.1 M, HeapFree 3.0 M; then icall thunks and
+    QueryPerformanceCounter.
+  - The host benchmark (`UB_INVOKE_BENCH`) rules out `mono_runtime_invoke`: 100 invokes made 15 Win32
+    calls. The sections are Boehm's allocation lock (one per managed allocation). The host also went
+    through a global mutex and a `std::map` (SideTable) for each lock operation.
+  - **CRITICAL_SECTION in guest memory, as on Windows:** OwningThread (+16) holds the owner's thread id
+    (gs:[0x48]), RecursionCount (+12) its depth.
+    - Enter takes a free or own section in its stub (lock cmpxchg) and calls the host only to wait.
+    - Leave and TryEnter never call the host.
+    - Host waiters poll: spin, then yield, then 20-100 µs sleeps.
+    - SleepConditionVariableCS releases the section under the condition's host mutex and retakes it
+      at its old depth; Wake* take that mutex, so no wake is lost.
+  - Host: all 6 tests pass (including recursive sections in ubtest.dll). Through the shim test, no
+    section call reaches the host any more; HeapAlloc/HeapFree lead now.

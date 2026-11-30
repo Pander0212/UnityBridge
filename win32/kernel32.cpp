@@ -15,6 +15,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <thread>
+#include <sched.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <pthread.h>
@@ -460,19 +461,57 @@ private:
   std::map<uintptr_t, std::unique_ptr<T>> objects_;
 };
 
-SideTable<std::recursive_mutex> g_criticalSections;
 SideTable<std::shared_mutex> g_srwLocks;
 SideTable<std::condition_variable_any> g_conditions;
 
+// CRITICAL_SECTION (M10). Mono's GC takes one for every allocation: millions of calls, each a round trip
+// into the host when they lived in a side table. Now, as on Windows, the state is the section's own memory:
+// OwningThread (+16) holds the owner's thread id (the TEB's ClientId.UniqueThread, gs:[0x48]),
+// RecursionCount (+12) its depth. The stubs take and release an uncontended section in guest code
+// (Runtime::EmitStub, lock cmpxchg); only a section another thread holds comes here, to wait for it.
+// Waiters poll (a release in guest code wakes no one): spinning, then yielding, then short sleeps.
+uint64_t ThisThreadId() {
+  uint64_t id = 0;
+#if defined(__APPLE__)
+  pthread_threadid_np(nullptr, &id);
+#else
+  id = static_cast<uint64_t>(gettid());
+#endif
+  return static_cast<DWORD>(id);
+}
+std::atomic<uint64_t>& CsOwner(uint64_t cs) { return *reinterpret_cast<std::atomic<uint64_t>*>(cs + 16); }
+int32_t& CsDepth(uint64_t cs) { return *reinterpret_cast<int32_t*>(cs + 12); }
+
+bool CsTry(uint64_t cs, uint64_t tid) {
+  if (CsOwner(cs).load(std::memory_order_acquire) == tid) { ++CsDepth(cs); return true; }
+  uint64_t free = 0;
+  if (!CsOwner(cs).compare_exchange_strong(free, tid, std::memory_order_acquire)) return false;
+  CsDepth(cs) = 1;
+  return true;
+}
+void CsAcquire(uint64_t cs) {
+  const uint64_t tid = ThisThreadId();
+  for (unsigned spin = 0; !CsTry(cs, tid); ++spin) {
+    if (spin < 64) continue;
+    if (spin < 256) sched_yield();
+    else usleep(spin < 1024 ? 20 : 100);
+  }
+}
+void CsRelease(uint64_t cs) {
+  if (--CsDepth(cs) <= 0) {
+    CsDepth(cs) = 0;
+    CsOwner(cs).store(0, std::memory_order_release);
+  }
+}
+
 uint64_t InitializeCriticalSection(CallContext& c) {
-  std::memset(c.Ptr<void>(0), 0, 40);  // sizeof(CRITICAL_SECTION) on x64
-  g_criticalSections.Get(c.Arg(0));
+  std::memset(c.Ptr<void>(0), 0, 40);  // sizeof(CRITICAL_SECTION) on x64: free, no owner
   return kTrue;  // InitializeCriticalSectionEx/AndSpinCount return BOOL; the void variant ignores it
 }
-uint64_t DeleteCriticalSection(CallContext& c) { g_criticalSections.Erase(c.Arg(0)); return 0; }
-uint64_t EnterCriticalSection(CallContext& c) { g_criticalSections.Get(c.Arg(0)).lock(); return 0; }
-uint64_t LeaveCriticalSection(CallContext& c) { g_criticalSections.Get(c.Arg(0)).unlock(); return 0; }
-uint64_t TryEnterCriticalSection(CallContext& c) { return g_criticalSections.Get(c.Arg(0)).try_lock() ? kTrue : kFalse; }
+uint64_t DeleteCriticalSection(CallContext&) { return 0; }
+uint64_t EnterCriticalSection(CallContext& c) { CsAcquire(c.Arg(0)); return 0; }
+uint64_t LeaveCriticalSection(CallContext& c) { CsRelease(c.Arg(0)); return 0; }
+uint64_t TryEnterCriticalSection(CallContext& c) { return CsTry(c.Arg(0), ThisThreadId()) ? kTrue : kFalse; }
 
 uint64_t InitializeSRWLock(CallContext& c) { Store<uint64_t>(c.Arg(0), 0); g_srwLocks.Get(c.Arg(0)); return 0; }
 uint64_t AcquireSRWLockExclusive(CallContext& c) { g_srwLocks.Get(c.Arg(0)).lock(); return 0; }
@@ -504,21 +543,39 @@ uint64_t SleepConditionVariableSRW(CallContext& c) {
 }
 // (cv, CRITICAL_SECTION*, ms): the section is held once by the caller (a recursive hold would stay
 // held while waiting, which Windows does not do either for a single level).
+// The section is released while waiting and taken again after (at its depth before). The condition's host
+// mutex is taken before the release, so a wake from a thread that took the section after it cannot be lost.
+std::mutex g_cvMutex;
 uint64_t SleepConditionVariableCS(CallContext& c) {
   constexpr DWORD INFINITE = 0xffffffffu, ERROR_TIMEOUT = 1460;
   auto& cv = g_conditions.Get(c.Arg(0));
-  auto& section = g_criticalSections.Get(c.Arg(1));
+  const uint64_t cs = c.Arg(1);
   const auto ms = static_cast<DWORD>(c.Arg(2));
-  std::unique_lock guard {section, std::adopt_lock};
+  std::unique_lock guard {g_cvMutex};
+  const int32_t depth = CsDepth(cs);
+  CsDepth(cs) = 0;
+  CsOwner(cs).store(0, std::memory_order_release);
   bool signalled = true;
   if (ms == INFINITE) cv.wait(guard);
   else signalled = cv.wait_for(guard, std::chrono::milliseconds(ms)) == std::cv_status::no_timeout;
-  guard.release();
+  guard.unlock();
+  CsAcquire(cs);
+  CsDepth(cs) = depth > 0 ? depth : 1;
   return signalled ? kTrue : SetError(ERROR_TIMEOUT, kFalse);
 }
 uint64_t InitializeConditionVariable(CallContext& c) { Store<uint64_t>(c.Arg(0), 0); g_conditions.Get(c.Arg(0)); return 0; }
-uint64_t WakeAllConditionVariable(CallContext& c) { g_conditions.Get(c.Arg(0)).notify_all(); return 0; }
-uint64_t WakeConditionVariable(CallContext& c) { g_conditions.Get(c.Arg(0)).notify_one(); return 0; }
+uint64_t WakeAllConditionVariable(CallContext& c) {
+  auto& cv = g_conditions.Get(c.Arg(0));
+  std::scoped_lock guard {g_cvMutex};  // a CS sleeper releases its section under it: no lost wake
+  cv.notify_all();
+  return 0;
+}
+uint64_t WakeConditionVariable(CallContext& c) {
+  auto& cv = g_conditions.Get(c.Arg(0));
+  std::scoped_lock guard {g_cvMutex};
+  cv.notify_one();
+  return 0;
+}
 
 uint64_t InitializeSListHead(CallContext& c) { std::memset(c.Ptr<void>(0), 0, 16); return 0; }
 

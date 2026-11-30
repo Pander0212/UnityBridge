@@ -1,6 +1,7 @@
 UnityBridge M11: Xcode 26's iOS SDK declares objc_msgSend and objc_msgSendSuper without parameters on arm64
 (OBJC_OLD_DISPATCH_PROTOTYPES is unavailable there), so the untyped calls in mono-threads-mach-helper.c do
-not compile; they go through typed function pointers instead.
+not compile; they go through typed function pointers instead. struct objc_super's class field is named
+super_class in the modern runtime.
 
 diff --git a/mono/utils/mono-threads-mach-helper.c b/mono/utils/mono-threads-mach-helper.c
 --- a/mono/utils/mono-threads-mach-helper.c
@@ -19,11 +20,13 @@ diff --git a/mono/utils/mono-threads-mach-helper.c b/mono/utils/mono-threads-mac
   * We cannot include mono-threads.h as this includes io-layer internal types
   * which conflicts with objc.
   * Hence the hack here.
-@@ -58,7 +65,7 @@
+@@ -57,8 +64,8 @@
+ {
  	struct objc_super super;
  	super.receiver = self;
- 	super.class = nsobject;
+-	super.class = nsobject;
 -	objc_msgSendSuper (&super, dealloc);
++	super.super_class = nsobject;  /* UnityBridge (M11): the modern runtime's field name */
 +	UB_MSG_SUPER (&super, dealloc);
  
  	mono_thread_info_detach ();

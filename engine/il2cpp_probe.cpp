@@ -38,6 +38,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
+#include <mach-o/dyld.h>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -914,11 +915,24 @@ bool StartNativeMono(const char* dataDir, Report& report) {
     report.Line("Mono: UB_MONO_FEX set, the Windows Mono under FEX is used");
     return false;
   }
-  void* lib = dlopen("@rpath/libmonobdwgc-2.0.dylib", RTLD_NOW | RTLD_LOCAL);
+  // The app's Frameworks folder, next to the executable (as ANGLE is loaded); @rpath as a fallback.
+  std::string path = "@rpath/libmonobdwgc-2.0.dylib";
+  {
+    char exe[2048];
+    uint32_t size = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &size) == 0) {
+      std::string dir = exe;
+      if (const size_t slash = dir.find_last_of('/'); slash != std::string::npos) dir.resize(slash);
+      const std::string bundled = dir + "/Frameworks/libmonobdwgc-2.0.dylib";
+      if (access(bundled.c_str(), R_OK) == 0) path = bundled;
+    }
+  }
+  void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!lib) {
     report.Line("Mono: no native Mono in the app (%s); the Windows Mono under FEX is used", dlerror());
     return false;
   }
+  report.Line("Mono: native Mono %s", path.c_str());
   const auto setRegion = reinterpret_cast<void (*)(void*, void*, size_t)>(dlsym(lib, "mono_jit_set_code_region"));
   if (!setRegion) {
     report.Line("Mono: the native Mono has no mono_jit_set_code_region; the Windows Mono under FEX is used");

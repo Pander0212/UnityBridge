@@ -2377,3 +2377,7 @@ that its host checks are done).
       used by `GetCurrentDirectoryW`, `GetFullPathNameW` and relative paths in `HostPath`). Mono mode sets
       it to the game's folder.
   - Pink images: to look at with the next log (shader programs that fail to compile or are missing).
+  - **Diagnostics for the pink images:** the release player logs no shader errors. The engine's
+    `glCompileShader`/`glLinkProgram` are wrapped (dlsym). A shader that does not compile or a program
+    that does not link is logged with ANGLE's info log, and for shaders the start of the GLSL source.
+    At most 24 entries.

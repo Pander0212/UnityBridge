@@ -465,6 +465,49 @@ static void patch_uv_starts_at_top(tl_lib *unity)
                                     : "left on Unity's SurfaceTexture path (no video)");
 }
 
+// M10 (run 141: pink images, no message from the release player): GLSL that does not compile or link is
+// logged with ANGLE's info log and the start of the source, at most 24 times.
+static void (*r_glCompileShader)(unsigned);
+static void (*r_glLinkProgram)(unsigned);
+static int g_gl_errors_logged;
+static void gl_log_info(const char *what, unsigned id, int program)
+{
+    void (*get_iv)(unsigned, unsigned, int *) = (void (*)(unsigned, unsigned, int *))
+        (g_bionic_dlsym ? g_bionic_dlsym(g_gl_handle, program ? "glGetProgramiv" : "glGetShaderiv") : NULL);
+    void (*get_log)(unsigned, int, int *, char *) = (void (*)(unsigned, int, int *, char *))
+        (g_bionic_dlsym ? g_bionic_dlsym(g_gl_handle, program ? "glGetProgramInfoLog" : "glGetShaderInfoLog") : NULL);
+    if (!get_iv || !get_log) return;
+    int ok = 1;
+    get_iv(id, program ? 0x8B82 /* GL_LINK_STATUS */ : 0x8B81 /* GL_COMPILE_STATUS */, &ok);
+    if (ok || g_gl_errors_logged >= 24) return;
+    ++g_gl_errors_logged;
+    char log[1600] = {0};
+    int len = 0;
+    get_log(id, (int)sizeof(log) - 1, &len, log);
+    for (char *c = log; *c; c++) if (*c == '\n') *c = ' ';
+    line("GL %s %u failed: %s", what, id, log);
+    if (!program) {
+        void (*get_src)(unsigned, int, int *, char *) = (void (*)(unsigned, int, int *, char *))
+            (g_bionic_dlsym ? g_bionic_dlsym(g_gl_handle, "glGetShaderSource") : NULL);
+        if (get_src) {
+            char src[900] = {0};
+            get_src(id, (int)sizeof(src) - 1, &len, src);
+            for (char *c = src; *c; c++) if (*c == '\n') *c = '|';
+            line("GL   source: %s", src);
+        }
+    }
+}
+static void w_glCompileShader(unsigned shader)
+{
+    r_glCompileShader(shader);
+    gl_log_info("shader", shader, 0);
+}
+static void w_glLinkProgram(unsigned program)
+{
+    r_glLinkProgram(program);
+    gl_log_info("program", program, 1);
+}
+
 static void *ub_dlsym(void *handle, const char *name)
 {
     if (handle == &g_il2cpp_handle) {
@@ -491,6 +534,16 @@ static void *ub_dlsym(void *handle, const char *name)
         if (!g_gl_handle) g_gl_handle = handle;
         r_glBindFramebuffer = (void (*)(unsigned, unsigned))r;
         return (void *)w_glBindFramebuffer;
+    }
+    if (r && name && !strcmp(name, "glCompileShader")) {
+        if (!g_gl_handle) g_gl_handle = handle;
+        r_glCompileShader = (void (*)(unsigned))r;
+        return (void *)w_glCompileShader;
+    }
+    if (r && name && !strcmp(name, "glLinkProgram")) {
+        if (!g_gl_handle) g_gl_handle = handle;
+        r_glLinkProgram = (void (*)(unsigned))r;
+        return (void *)w_glLinkProgram;
     }
     if (r && name && !strcmp(name, "glGetString")) {
         r_glGetString = (const unsigned char *(*)(unsigned))r;

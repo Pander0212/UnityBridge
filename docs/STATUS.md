@@ -2565,3 +2565,19 @@ that its host checks are done).
       classes (ANGLE has no GL timer queries) and sums each buffer's GPU interval.
     - Each profile round then logs "gpu: FPS, GPU busy %, ms a frame, command buffers a frame, longest
       buffer, thermal state" (NSProcessInfo.thermalState).
+- **Run 161 on the device: GPU-bound, measured.**
+  - "gpu: 43.8 FPS, GPU busy 60 % (13.7 ms a frame)", then "35.7 FPS, busy 100 % (27.9 ms)", then
+    "30.4 FPS, busy 100 % (32.9 ms), longest buffer 68 ms; thermal serious".
+  - Command buffers: -[AGXG15FamilyCommandBuffer commit], 4-6.5 a frame. Memory: 2.5 GB.
+  - **From the game data (host):** five cameras, all HDR with MSAA allowed. One renders into
+    "Call-System", a 2560x1600 render texture with 4x MSAA. Quality "Ultra".
+  - **Change (layer, native and FEX Mono):**
+    - Every 3 s, on the engine's main thread inside a runtime_invoke, Unity's own API turns off:
+      - allowHDR/allowMSAA of every camera (`Camera.allCameras`);
+      - MSAA of every render texture with antiAliasing > 1 (`Resources.FindObjectsOfTypeAll`,
+        `Release`, `antiAliasing = 1`);
+      - `m_MSAA`/`m_SupportsHDR` of the render pipeline asset.
+    - The main thread is the one that called il2cpp_init.
+    - It logs "UB_MONO GPU load: ..." when something was changed. `UB_GPU_DESKTOP` keeps the game's
+      settings.
+    - On the host (no libunity) the calls end in caught exceptions; the layer's checks pass.

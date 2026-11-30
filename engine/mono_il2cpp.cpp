@@ -8,6 +8,8 @@
 #include "win32/hle.h"
 
 #include <atomic>
+#include <chrono>
+#include <pthread.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,8 @@ MakeGuestCallback g_makeCallback;
 Config g_config;
 IcallRegistrar g_icallRegistrar = nullptr;
 uint64_t g_domain = 0;
+pthread_t g_mainThread {};  // the thread that called il2cpp_init (the engine's main thread)
+bool g_mainKnown = false;
 
 std::mutex g_mutex;
 std::unordered_map<std::string, uintptr_t> g_exports;
@@ -153,6 +157,8 @@ int Init(const char* domainName) {
   g_domain = M(mono_jit_init_version, U(domainName ? domainName : "Unity Root Domain"), U("v4.0.30319"));
   if (!g_domain) { Log("mono_jit_init_version failed"); return 0; }
   NoteAssembly(M(mono_image_get_assembly, M(mono_get_corlib)));
+  g_mainThread = pthread_self();  // il2cpp_init: the engine's main thread
+  g_mainKnown = true;
   // il2cpp has every assembly of the build loaded from the start, and Unity finds them by listing the
   // domain's assemblies: open them all.
   int opened = 0;
@@ -439,7 +445,136 @@ uint64_t TypeGetClassOrElementClass(uint64_t t) {
 
 // ---- invocation and exceptions ------------------------------------------------------------------
 
-uint64_t RuntimeInvoke(uint64_t m, void* obj, void** params, uint64_t* exc) { return M(mono_runtime_invoke, m, U(obj), U(params), U(exc)); }
+// ---- GPU load (M11) ------------------------------------------------------------------------------
+// A PC game's graphics settings are a desktop GPU's: Town of Temptation renders through five HDR cameras
+// with MSAA, one into a 2560x1600 render texture with 4x MSAA, and the iPhone's GPU was busy 100 % at
+// 28-33 ms a frame, throttling (run 161). Every few seconds, on the engine's main thread (inside a
+// runtime_invoke, where Unity's API may be called), Unity's own API turns those off: allowHDR and allowMSAA
+// of every camera, antiAliasing of every render texture (released first, recreated without MSAA on its next
+// use), and m_MSAA / m_SupportsHDR of the render pipeline asset (LWRP/URP). UB_GPU_DESKTOP keeps them.
+
+thread_local bool t_inTweak = false;
+
+uint64_t CoreImage() {
+  static uint64_t core = 0;
+  if (core) return core;
+  std::vector<uint64_t> assemblies;
+  {
+    std::scoped_lock lock {g_mutex};
+    assemblies = g_assemblies;
+  }
+  for (const uint64_t a : assemblies) {
+    const uint64_t img = M(mono_assembly_get_image, a);
+    const char* name = img ? P<const char>(M(mono_image_get_name, img)) : nullptr;
+    if (name && std::strcmp(name, "UnityEngine.CoreModule") == 0) return core = img;
+  }
+  return 0;
+}
+
+uint64_t FieldInHierarchy(uint64_t klass, const char* name) {
+  for (uint64_t k = klass; k; k = M(mono_class_get_parent, k))
+    if (const uint64_t f = M(mono_class_get_field_from_name, k, U(name))) return f;
+  return 0;
+}
+
+uint64_t InvokeQuiet(uint64_t method, uint64_t obj, void** args) {
+  uint64_t exc = 0;
+  const uint64_t r = method ? M(mono_runtime_invoke, method, obj, U(args), U(&exc)) : 0;
+  return exc ? 0 : r;
+}
+
+void ReduceGpuLoad() {
+  const uint64_t core = CoreImage();
+  if (!core) return;
+  static int logs = 0;
+  // Cameras: allowHDR, allowMSAA.
+  const uint64_t camera = M(mono_class_from_name, core, U("UnityEngine"), U("Camera"));
+  const uint64_t allCameras = camera ? M(mono_class_get_method_from_name, camera, U("get_allCameras"), 0) : 0;
+  const uint64_t getHdr = camera ? M(mono_class_get_method_from_name, camera, U("get_allowHDR"), 0) : 0;
+  const uint64_t setHdr = camera ? M(mono_class_get_method_from_name, camera, U("set_allowHDR"), 1) : 0;
+  const uint64_t getMsaa = camera ? M(mono_class_get_method_from_name, camera, U("get_allowMSAA"), 0) : 0;
+  const uint64_t setMsaa = camera ? M(mono_class_get_method_from_name, camera, U("set_allowMSAA"), 1) : 0;
+  int cameras = 0;
+  if (const uint64_t array = InvokeQuiet(allCameras, 0, nullptr)) {
+    const uint64_t n = M(mono_array_length, array);
+    for (uint64_t i = 0; i < n; ++i) {
+      const uint64_t cam = reinterpret_cast<const uint64_t*>(array + 32)[i];
+      if (!cam) continue;
+      const uint64_t hdr = InvokeQuiet(getHdr, cam, nullptr), msaa = InvokeQuiet(getMsaa, cam, nullptr);
+      const bool on = (hdr && *P<uint8_t>(M(mono_object_unbox, hdr))) || (msaa && *P<uint8_t>(M(mono_object_unbox, msaa)));
+      if (!on) continue;
+      uint8_t off = 0;
+      void* args[1] = {&off};
+      InvokeQuiet(setHdr, cam, args);
+      InvokeQuiet(setMsaa, cam, args);
+      ++cameras;
+    }
+  }
+  // Render textures with MSAA.
+  int textures = 0;
+  const uint64_t rt = M(mono_class_from_name, core, U("UnityEngine"), U("RenderTexture"));
+  const uint64_t resources = M(mono_class_from_name, core, U("UnityEngine"), U("Resources"));
+  const uint64_t findAll = resources ? M(mono_class_get_method_from_name, resources, U("FindObjectsOfTypeAll"), 1) : 0;
+  if (rt && findAll) {
+    uint64_t type = M(mono_type_get_object, g_domain, M(mono_class_get_type, rt));
+    void* args[1] = {P<void>(type)};
+    if (const uint64_t array = InvokeQuiet(findAll, 0, args)) {
+      const uint64_t getAa = M(mono_class_get_method_from_name, rt, U("get_antiAliasing"), 0);
+      const uint64_t setAa = M(mono_class_get_method_from_name, rt, U("set_antiAliasing"), 1);
+      const uint64_t release = M(mono_class_get_method_from_name, rt, U("Release"), 0);
+      const uint64_t n = M(mono_array_length, array);
+      for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t tex = reinterpret_cast<const uint64_t*>(array + 32)[i];
+        const uint64_t aa = tex ? InvokeQuiet(getAa, tex, nullptr) : 0;
+        if (!aa || *P<int32_t>(M(mono_object_unbox, aa)) <= 1) continue;
+        InvokeQuiet(release, tex, nullptr);
+        int32_t one = 1;
+        void* a1[1] = {&one};
+        InvokeQuiet(setAa, tex, a1);
+        ++textures;
+      }
+    }
+  }
+  // The render pipeline asset (LWRP/URP): MSAA and HDR.
+  int pipeline = 0;
+  const uint64_t gs = M(mono_class_from_name, core, U("UnityEngine.Rendering"), U("GraphicsSettings"));
+  const uint64_t getAsset = gs ? M(mono_class_get_method_from_name, gs, U("get_renderPipelineAsset"), 0) : 0;
+  if (const uint64_t asset = InvokeQuiet(getAsset, 0, nullptr)) {
+    const uint64_t klass = M(mono_object_get_class, asset);
+    if (const uint64_t f = FieldInHierarchy(klass, "m_MSAA")) {
+      int32_t v = 0;
+      M(mono_field_get_value, asset, f, U(&v));
+      if (v > 1) { v = 1; M(mono_field_set_value, asset, f, U(&v)); ++pipeline; }
+    }
+    if (const uint64_t f = FieldInHierarchy(klass, "m_SupportsHDR")) {
+      uint8_t v = 0;
+      M(mono_field_get_value, asset, f, U(&v));
+      if (v) { v = 0; M(mono_field_set_value, asset, f, U(&v)); ++pipeline; }
+    }
+  }
+  if ((cameras || textures || pipeline) && logs++ < 20)
+    Log("GPU load: HDR and MSAA off for %d camera(s), MSAA off for %d render texture(s), %d pipeline setting(s) off",
+        cameras, textures, pipeline);
+}
+
+void MaybeReduceGpuLoad() {
+  static const bool desktop = std::getenv("UB_GPU_DESKTOP") != nullptr;
+  if (desktop || t_inTweak || !g_mainKnown || !pthread_equal(pthread_self(), g_mainThread)) return;
+  static uint32_t calls = 0;
+  if ((++calls & 1023) != 0) return;
+  static std::chrono::steady_clock::time_point next {};
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next) return;
+  next = now + std::chrono::seconds(3);
+  t_inTweak = true;
+  ReduceGpuLoad();
+  t_inTweak = false;
+}
+
+uint64_t RuntimeInvoke(uint64_t m, void* obj, void** params, uint64_t* exc) {
+  MaybeReduceGpuLoad();
+  return M(mono_runtime_invoke, m, U(obj), U(params), U(exc));
+}
 uint64_t RuntimeInvokeConvertArgs(uint64_t m, void* obj, uint64_t* args, int count, uint64_t* exc) {
   const uint64_t objectClass = M(mono_get_object_class);
   const uint64_t array = M(mono_array_new, g_domain, objectClass, static_cast<uint64_t>(count));

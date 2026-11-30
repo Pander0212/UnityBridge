@@ -90,8 +90,9 @@ case "$TARGET" in
 esac
 mkdir -p "$TARGET"
 cd "$TARGET"
-# Today's compilers make old C's lax conversions errors; Unity's own flags are kept otherwise.
-CFLAGS_COMMON="-O2 -g -fPIC -fcommon -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
+# Today's compilers make old C's lax conversions errors, and Xcode 26's clang (C23) rejects the old K&R
+# definitions of the in-tree libgc: C99 with those errors as warnings.
+CFLAGS_COMMON="-std=gnu99 -O2 -g -fPIC -fcommon -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
 if [ ! -f config.status ]; then
   CFLAGS="$CFLAGS_COMMON" ../src/configure "${HOST[@]}" --disable-mcs-build --with-glib=embedded --disable-nls --disable-btls \
     --with-mcs-docs=no --prefix="$WORK/$TARGET/inst" --disable-parallel-mark --with-sigaltstack=no \

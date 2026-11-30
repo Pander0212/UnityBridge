@@ -850,6 +850,8 @@ void SetTreeParams(Value& entry, const GlesOut& g, NameTable& names) {
     }
 }
 
+constexpr int kTierCount = 3;  // graphics tiers 0..2; a subprogram for all of them says 3
+
 // A 2019 subprogram's variant key: its global and local keywords and its hardware tier.
 std::vector<int64_t> VariantKey(const Value& sp) {
   std::vector<int64_t> k;
@@ -994,12 +996,26 @@ void Add2019Pass(Value& pass, const Segments& dx, std::vector<std::string>& reco
     v.Field("m_BlobIndex")->bits = it->second.vs;
     v.Field("m_GpuProgramType")->SetInt(kTypeGles3);
     SetTreeParams(v, it->second.out, table);
-    addedVs.push_back(std::move(v));
     Value f = psEntry;
     f.Field("m_BlobIndex")->bits = it->second.ps;
     f.Field("m_GpuProgramType")->SetInt(kTypeGles3);
     ClearParams(f);
     if (Value* sm = Path(f, {"m_Channels", "m_SourceMap"})) sm->SetInt(0);
+    // D3D11 compiles a variant once for all tiers (m_ShaderHardwareTier 3, the tier count); Unity's own
+    // GLES3 programs always come per tier (0, 1, 2), and the GLES player picks by its tier (run 143: every
+    // converted 2019 shader rejected, pink). So a tier-independent entry becomes three.
+    Value* vt = v.Field("m_ShaderHardwareTier");
+    Value* ft = f.Field("m_ShaderHardwareTier");
+    if (vt && ft && vt->Int() == kTierCount) {
+      for (int t = 0; t < kTierCount; ++t) {
+        vt->SetInt(t);
+        ft->SetInt(t);
+        addedVs.push_back(v);
+        addedPs.push_back(f);
+      }
+      continue;
+    }
+    addedVs.push_back(std::move(v));
     addedPs.push_back(std::move(f));
   }
   vsSubs->items.insert(vsSubs->items.end(), addedVs.begin(), addedVs.end());

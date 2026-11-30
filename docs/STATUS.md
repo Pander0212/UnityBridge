@@ -2401,3 +2401,18 @@ that its host checks are done).
       at its old depth; Wake* take that mutex, so no wake is lost.
   - Host: all 6 tests pass (including recursive sections in ubtest.dll). Through the shim test, no
     section call reaches the host any more; HeapAlloc/HeapFree lead now.
+- **Pink images (run 143), analysed on the host:**
+  - The textures are not the cause. The device's import (`ub-shader-convert --import`) on all of Town of
+    Temptation's files, read back with UnityPy: every converted texture (DXT -> ETC2, BC7 -> RGBA32)
+    decodes cleanly, with no magenta.
+  - The shaders are the cause. Unity reported "Could not find video decode shader pass ... in shader
+    Hidden/VideoDecode". That shader is one of ours (unity_builtin_extra, converted), so Unity had
+    rejected it, as every converted 2019 shader (error shader: pink).
+  - Compared with Unity's own 2019.2 Android shaders (`unity default resources`): their GLES3
+    subprograms always come per tier, with m_ShaderHardwareTier 0, 1 and 2. The game's D3D11
+    subprograms are compiled once for all tiers (tier 3, the tier count), and the converter copied that
+    3 into the GLES3 entries.
+  - **Fix:** a tier-3 D3D11 pair gives three GLES3 entries, for tiers 0, 1 and 2, sharing one record.
+    Import version 17, so the device converts again.
+  - Town of Temptation now: per file, (GLES3, tier 0/1/2) x 380 (unity_builtin_extra), x 3798
+    (sharedassets1), x 64 (globalgamemanagers.assets). All 6 host tests pass.

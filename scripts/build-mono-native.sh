@@ -79,6 +79,9 @@ case "$TARGET" in
     export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
     export CXX="$(xcrun -sdk iphoneos -f clang++) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
     export CPP="$CC -E" CXXCPP="$CXX -E"
+    # As Unity's iOS flags (build.pl), without MONOTOUCH (Xamarin's AOT-only runtime): Mono's own iOS
+    # paths (net/route.h from support/ios, no process handling).
+    EXTRA_CFLAGS="-DHOST_IOS -DDISABLE_POLICY_EVIDENCE=1 -DDISABLE_PROCESS_HANDLING=1"
     # As Unity's own iOS runtime: TLS through pthread keys, no sigaltstack, no shared handles, no
     # executables (only the library), no COM.
     # The answers to configure's run tests, which cannot run when cross compiling (Unity's build.pl).

@@ -29,6 +29,21 @@ endif()
 add_executable(ub-pe-inspect tools/pe_inspect.cpp)
 target_link_libraries(ub-pe-inspect PRIVATE ub_win32)
 
+# M11: the il2cpp-over-Mono layer against a native build of Unity's Mono (scripts/build-mono-native.sh),
+# on x86-64 Linux or aarch64 Linux (cmake/aarch64-linux.cmake; run under qemu-user).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    set(UB_NATIVE_CALL_ASM engine/call_native_arm64.S)
+  else()
+    set(UB_NATIVE_CALL_ASM engine/call_native_sysv.S win32/host_entry_x64.S)
+  endif()
+  add_executable(ub-mono-native-probe tools/mono_probe/native_main.cpp tools/mono_probe/shim_test.cpp
+    engine/mono_il2cpp.cpp engine/il2cpp_intercept.cpp engine/icall_bridge.cpp engine/il2cpp_bridge.cpp
+    engine/player_prefs.cpp ${UB_NATIVE_CALL_ASM})
+  target_link_libraries(ub-mono-native-probe PRIVATE ub_win32 dl pthread)
+  target_include_directories(ub-mono-native-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
   enable_testing()
   add_executable(win32-host-test tests/host/win32_host_test.cpp win32/host_entry_x64.S)

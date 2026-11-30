@@ -16,6 +16,7 @@
 // stack. So the engine, the main guest thread (stack + TEB), the loaded image and the thread runner
 // are never torn down after that point, and the probe runs once per app launch.
 #include "core/fex/fex_guest_engine.h"
+#include "core/ios/ios_jit_allocator.h"
 #include "engine/icall_bridge.h"
 #include "engine/il2cpp_bridge.h"
 #include "engine/il2cpp_intercept.h"
@@ -35,6 +36,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -902,6 +904,65 @@ uint64_t RedirectDir(const char* api, const char* requested) {
 uint64_t RedirectDataDir(const char* requested) { return RedirectDir("il2cpp_set_data_dir", requested); }
 uint64_t RedirectConfigDir(const char* requested) { return RedirectDir("il2cpp_set_config_dir", requested); }
 
+// M11: a Mono game on Unity's Mono fork built for arm64 iOS (libmonobdwgc-2.0.dylib in the app's
+// Frameworks, scripts/build-mono-native.sh), instead of the game's Windows Mono under FEX. The game's
+// IL is compiled by Mono's own arm64 JIT into a dual-mapped region (written through its read-write view,
+// executed through the read-execute one: scripts/mono-patches). Nothing runs under FEX. False when the
+// dylib is not there or does not start; the caller then takes the FEX path.
+bool StartNativeMono(const char* dataDir, Report& report) {
+  if (std::getenv("UB_MONO_FEX")) {
+    report.Line("Mono: UB_MONO_FEX set, the Windows Mono under FEX is used");
+    return false;
+  }
+  void* lib = dlopen("@rpath/libmonobdwgc-2.0.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!lib) {
+    report.Line("Mono: no native Mono in the app (%s); the Windows Mono under FEX is used", dlerror());
+    return false;
+  }
+  const auto setRegion = reinterpret_cast<void (*)(void*, void*, size_t)>(dlsym(lib, "mono_jit_set_code_region"));
+  if (!setRegion) {
+    report.Line("Mono: the native Mono has no mono_jit_set_code_region; the Windows Mono under FEX is used");
+    return false;
+  }
+  constexpr size_t kMonoJitBytes = size_t {128} << 20;
+  const auto start = std::chrono::steady_clock::now();
+  auto* region = new Core::DualMappedRegion(Core::DualMappedRegion::Allocate(kMonoJitBytes));
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+  if (!region->IsValid()) {
+    report.Line("Mono: no JIT region (%zu MiB, %lld ms); the Windows Mono under FEX is used", kMonoJitBytes >> 20,
+                static_cast<long long>(ms));
+    delete region;
+    return false;
+  }
+  setRegion(region->rx_addr, region->rw_addr, region->size);  // kept for the process
+  report.Line("Mono: native arm64 Mono, JIT code executed at %p, written at %p (%zu MiB, %lld ms)",
+              static_cast<void*>(region->rx_addr), static_cast<void*>(region->rw_addr), region->size >> 20,
+              static_cast<long long>(ms));
+  // A null dereference in JIT code becomes an explicit check, not a fault for Mono's signal handler; and
+  // faults that are not Mono's go on to the handlers installed before it.
+  setenv("MONO_DEBUG", "explicit-null-checks", 1);
+  if (const auto chaining = reinterpret_cast<void (*)(int)>(dlsym(lib, "mono_set_signal_chaining"))) chaining(1);
+
+  const std::string data = dataDir ? dataDir : "";
+  std::string game = data;
+  if (const size_t slash = game.find_last_of('/'); slash != std::string::npos) game.resize(slash);
+  MonoIl2cpp::Config cfg {data + "/Managed", game + "/MonoBleedingEdge", data + "/Managed", true};
+  // As on Windows, the game's own folder is the current directory (Town of Temptation reads
+  // "Language/german/ui.txt", run 141).
+  if (chdir(game.c_str()) != 0) report.Line("Mono: chdir(%s) failed: %s", game.c_str(), std::strerror(errno));
+  const bool bound = MonoIl2cpp::Init(
+      [lib](std::string_view name) -> std::optional<uintptr_t> {
+        if (void* p = dlsym(lib, std::string(name).c_str())) return reinterpret_cast<uintptr_t>(p);
+        return std::nullopt;
+      },
+      &MonoIl2cpp::NativeCall, MonoIl2cpp::NativeCallbacks(), cfg);
+  report.Line("Mono: assemblies %s, runtime files %s, current directory %s", cfg.managedDir.c_str(), cfg.monoDir.c_str(),
+              game.c_str());
+  report.Line("Mono: il2cpp-over-Mono layer %s (native); il2cpp_init left to the Unity engine",
+              bound ? "bound" : "NOT bound (exports missing)");
+  return bound;
+}
+
 } // namespace
 
 extern "C" int ub_win32_device_has_run();
@@ -939,6 +1000,7 @@ extern "C" int ub_il2cpp_probe_run(const char* dllPath, const char* dataDir, con
     report.Line("The Windows DLL test ran in this app session. Close and reopen the app, then run il2cpp_init first.");
     return finish(3);
   }
+  if (mono && g_engineMode && StartNativeMono(dataDir, report)) return finish(0);
 
   std::ifstream in(dllPath, std::ios::binary);
   const std::vector<uint8_t> file {std::istreambuf_iterator<char>(in), {}};

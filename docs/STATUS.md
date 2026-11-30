@@ -2465,3 +2465,35 @@ that its host checks are done).
   - All 6 host tests pass.
   - Next: arm64. The same build for aarch64 Linux (cross gcc), run under qemu-user, with JIT code
     written through a second, writable mapping as on iOS (patch to Mono's arm64 emitter).
+- **M11, step 2 (host): arm64 Mono with JIT code through a writable alias, under qemu.**
+  - `scripts/mono-patches/0001-jit-code-alias.patch`:
+    - `mono_jit_set_code_region(rx, rw, size)` gives Mono's code manager a region; it hands out its
+      chunks from there.
+    - Every write into code memory goes through `mono_jit_w()`, which turns an address in the region
+      into its writable alias. That covers the arm64 emitter (`arm_emit`, `arm_set_ins_bits`), so
+      instruction patching too; thunk data words; the final copy of a method; switch tables; and
+      clearing of chunks.
+    - Code is emitted at its RX address (PC-relative branches stay right) and only stored through the
+      alias.
+  - `scripts/build-mono-native.sh <dir> [x64 | aarch64-linux | ios]` applies the patches.
+    - aarch64-linux is a cross build with aarch64-linux-gnu-gcc.
+    - ios is arm64 iPhoneOS with Xcode's clang, as Unity's own iOS runtime: pthread TLS, no
+      sigaltstack, no shared handles, no executables, no COM.
+    - x64 and aarch64-linux were checked from the script.
+  - `ub-mono-native-probe` (CMake, x86-64 or aarch64 Linux; `cmake/aarch64-linux.cmake`):
+    - `UB_JIT_ALIAS=1` maps a memfd twice: read-execute, which cannot be written, and read-write, like
+      the iPhone's StikDebug region.
+    - Under qemu-aarch64 with Town of Temptation's assemblies: **all layer checks pass, and 124 KiB of
+      JIT code were written only through the alias**. A write it missed would fault on the RX mapping.
+  - **Device (first build):**
+    - `ub_il2cpp_probe_run` in engine mode, for a Mono game, first tries `libmonobdwgc-2.0.dylib` from
+      the app's Frameworks.
+    - It allocates a 128 MiB dual-mapped JIT region (StikDebug, as for FEX and Husk) and sets
+      `MONO_DEBUG=explicit-null-checks`, with signal chaining on.
+    - It changes to the game's folder and binds the layer natively.
+    - Without the dylib (or with `UB_MONO_FEX`) it takes the FEX path as before.
+  - CI "Probe IPA" builds Mono for iOS (cached by the script and patches) and puts it in Frameworks.
+    The step may fail without failing the IPA; logs go to `logs/mono-ios`.
+  - Known risk: libunity's icalls follow Android's AAPCS64, but Mono's iOS JIT calls them with
+    Apple's convention. The two differ only for arguments passed on the stack (after 8 integer or 8
+    float arguments), which Apple packs by size.

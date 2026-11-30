@@ -8,7 +8,9 @@
 .text
 .align 2
 .globl _ub_call_native
+.globl ub_call_native
 _ub_call_native:
+ub_call_native:
     stp x19, x20, [sp, #-16]!      // save callee-saved regs used to survive the call
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -39,7 +41,9 @@ _ub_call_native:
 .text
 .align 2
 .globl _ub_call_native_stack
+.globl ub_call_native_stack
 _ub_call_native_stack:
+ub_call_native_stack:
     stp x19, x20, [sp, #-16]!
     stp x29, x30, [sp, #-16]!
     mov x29, sp

@@ -4,13 +4,20 @@
 # Boehm GC as libmonobdwgc-2.0) built for this machine, so the il2cpp-over-Mono layer can call it
 # directly instead of running the game's Windows mono-2.0-bdwgc.dll under FEX.
 #
-# usage: scripts/build-mono-native.sh <work dir>
-#   -> <work dir>/x64/mono/mini/.libs/libmonobdwgc-2.0.so
+# usage: scripts/build-mono-native.sh <work dir> [x64 | aarch64-linux | ios]
+#   -> <work dir>/<target>/mono/mini/.libs/libmonobdwgc-2.0.so (ios: .dylib, install name
+#      @rpath/libmonobdwgc-2.0.dylib, copied to <work dir>/libmonobdwgc-2.0.dylib)
+# aarch64-linux: cross-built with aarch64-linux-gnu-gcc, run under qemu-user (the device's arm64 JIT).
+# ios: arm64 iPhoneOS with Xcode's clang (macOS; CI "Probe IPA"), for the app's Frameworks.
+# The patches in scripts/mono-patches are applied (JIT code through a writable alias, as iOS needs).
 # Only the runtime is built (no class libraries: the game ships its own MonoBleedingEdge/lib/mono).
 # Nothing of it goes into the repository.
 set -euo pipefail
+JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 
 WORK=${1:?work dir}
+TARGET=${2:-x64}
+PATCHES=$(cd "$(dirname "$0")/mono-patches" && pwd)
 MONO_COMMIT=001418717a16496df8bdb60748c3f221da563da1   # unity-2019.2-mbe, 2020-03-04
 mkdir -p "$WORK"
 cd "$WORK"
@@ -39,20 +46,54 @@ sub() {  # <dir> <url> <path in parent>
 sub src https://github.com/Unity-Technologies/bdwgc.git external/bdwgc
 sub src/external/bdwgc https://github.com/Unity-Technologies/libatomic_ops.git libatomic_ops
 
+for p in "$PATCHES"/*.patch; do
+  if ! git -C src apply --reverse --check "$p" 2>/dev/null; then
+    git -C src apply "$p"
+  fi
+done
+
 if [ ! -f src/configure ]; then
   (cd src && NOCONFIGURE=1 ./autogen.sh > ../autogen.log 2>&1)
 fi
 
-mkdir -p x64
-cd x64
+HOST=()
+case "$TARGET" in
+  x64) ;;
+  aarch64-linux) HOST=(--host=aarch64-linux-gnu) ;;
+  ios)
+    SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+    export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
+    export CXX="$(xcrun -sdk iphoneos -f clang++) -arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
+    export CPP="$CC -E" CXXCPP="$CXX -E"
+    # As Unity's own iOS runtime: TLS through pthread keys, no sigaltstack, no shared handles, no
+    # executables (only the library), no COM.
+    HOST=(--host=aarch64-apple-darwin --with-tls=pthread --disable-shared-handles --disable-executables
+          --enable-minimal=shared_perfcounters,com)
+    ;;
+  *) echo "unknown target $TARGET" >&2; exit 2 ;;
+esac
+mkdir -p "$TARGET"
+cd "$TARGET"
 # Today's compilers make old C's lax conversions errors; Unity's own flags are kept otherwise.
 CFLAGS_COMMON="-O2 -g -fPIC -fcommon -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
 if [ ! -f config.status ]; then
-  CFLAGS="$CFLAGS_COMMON" ../src/configure --disable-mcs-build --with-glib=embedded --disable-nls --disable-btls \
-    --with-mcs-docs=no --prefix="$WORK/x64/inst" --disable-parallel-mark --with-sigaltstack=no \
-    --enable-minimal=shared_perfcounters > ../configure.log 2>&1
+  CFLAGS="$CFLAGS_COMMON" ../src/configure "${HOST[@]}" --disable-mcs-build --with-glib=embedded --disable-nls --disable-btls \
+    --with-mcs-docs=no --prefix="$WORK/$TARGET/inst" --disable-parallel-mark --with-sigaltstack=no \
+    $([ "$TARGET" = ios ] || echo --enable-minimal=shared_perfcounters) > configure.log 2>&1
 fi
-make -j"$(nproc)" -C libgc > ../libgc.log 2>&1
-make -j"$(nproc)" -C external/bdwgc CFLAGS="$CFLAGS_COMMON" > ../bdwgc.log 2>&1
-make -j"$(nproc)" -C mono > ../mono.log 2>&1
-ls -la mono/mini/.libs/libmonobdwgc-2.0.so*
+# Mono's old in-tree libgc (mono-boehm) is not configured for aarch64; libmonobdwgc uses external/bdwgc.
+if [ -d libgc ]; then make -j"$JOBS" -C libgc > libgc.log 2>&1; fi
+make -j"$JOBS" -C external/bdwgc CFLAGS="$CFLAGS_COMMON" > bdwgc.log 2>&1
+# The runtime and the mono executables (mono/profiler's tools need a zlib the cross sysroot lacks).
+# Logs: <work dir>/<target>/*.log.
+: > mono.log
+for d in eglib arch utils sgen metadata mini; do make -j"$JOBS" -C mono/$d >> mono.log 2>&1; done
+if [ "$TARGET" = ios ]; then
+  cp mono/mini/.libs/libmonobdwgc-2.0.1.dylib "$WORK/libmonobdwgc-2.0.dylib" 2>/dev/null ||
+    cp "$(ls mono/mini/.libs/libmonobdwgc-2.0*.dylib | head -1)" "$WORK/libmonobdwgc-2.0.dylib"
+  install_name_tool -id @rpath/libmonobdwgc-2.0.dylib "$WORK/libmonobdwgc-2.0.dylib"
+  ls -la "$WORK/libmonobdwgc-2.0.dylib"
+  xcrun nm -gU "$WORK/libmonobdwgc-2.0.dylib" | grep -c " _mono_" || true
+else
+  ls -la mono/mini/.libs/libmonobdwgc-2.0.so*
+fi
